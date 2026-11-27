@@ -68,11 +68,17 @@ class ClipboardFilterPanel extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 12),
-            SwitchListTile(
-              title: const Text('Favorites Only'),
-              subtitle: const Text('Keep starred clips only'),
-              value: provider.filterFavorites,
-              onChanged: provider.setFilterFavorites,
+            // Material wrapper: ListTile paints on the nearest Material, which
+            // sits behind this panel's colored Container — without one the
+            // framework throws the "ink splashes may be invisible" assertion.
+            Material(
+              type: MaterialType.transparency,
+              child: SwitchListTile(
+                title: const Text('Favorites Only'),
+                subtitle: const Text('Keep starred clips only'),
+                value: provider.filterFavorites,
+                onChanged: provider.setFilterFavorites,
+              ),
             ),
             const SizedBox(height: 8),
             const Text('Type',

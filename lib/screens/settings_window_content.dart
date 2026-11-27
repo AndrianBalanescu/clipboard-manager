@@ -201,19 +201,24 @@ class _Section extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 6),
-        Container(
-          decoration: BoxDecoration(
-            color: Theme.of(context).brightness == Brightness.dark
-                ? AppTheme.surfaceElevatedDark.withValues(alpha: 0.6)
-                : AppTheme.cardLight,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
+        Material(
+          // Tiles inside colored Containers paint on the nearest Material —
+          // provide a transparent one directly beneath the decoration.
+          type: MaterialType.transparency,
+          child: Container(
+            decoration: BoxDecoration(
               color: Theme.of(context).brightness == Brightness.dark
-                  ? AppTheme.borderDark
-                  : AppTheme.borderLight,
+                  ? AppTheme.surfaceElevatedDark.withValues(alpha: 0.6)
+                  : AppTheme.cardLight,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? AppTheme.borderDark
+                    : AppTheme.borderLight,
+              ),
             ),
+            child: Column(children: children),
           ),
-          child: Column(children: children),
         ),
         const SizedBox(height: 18),
       ],
