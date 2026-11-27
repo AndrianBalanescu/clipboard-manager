@@ -26,6 +26,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: flutter pub get
       - run: flutter test
+      - name: CocoaPods cache/setup
+        run: |
+          pod --version || sudo gem install cocoapods
       - run: flutter build macos --release
       # Zip preserving symlinks & permissions so Gatekeeper doesn't re-sign
       - name: Package macOS zip

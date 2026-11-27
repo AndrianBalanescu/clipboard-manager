@@ -1,6 +1,6 @@
 # PocketBase
 assets/pocketbase/
-macos/
+/macos/
 pb_data/
 db/pb_data/
 *.db
