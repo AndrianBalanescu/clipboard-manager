@@ -52,16 +52,11 @@ Flutter Client (macOS; Linux/Windows pending)
 
 ---
 
----
-
 ## 📚 Documentation
 
-- **[Features & Capabilities](docs/FEATURES.md)** — Detailed breakdown of transforms, triage, search, and cleanup tools.
-- **[Feature Comparison Matrix](docs/FEATURE_COMPARISON.md)** — ClipboardApp vs. Maccy, Raycast, Paste, CleanClip, and PastePal.
-- **[Architecture & Performance Audit](docs/ARCHITECTURE_AUDIT.md)** — PocketBase hooks, latency budgets, and concurrency architecture.
-- **[Audit & Remediation Report](docs/AUDIT_FALLACIES_2026-09-20.md)** — 2026-09 remediation summary with test and endpoint verification.
-- **[PocketBase Bundling Runbook](docs/POCKETBASE_BUNDLING_SETUP.md)** — Packaging, sandbox entitlements, and standalone macOS distribution.
-- **[Competitive Research](docs/COMPETITIVE_LANDSCAPE.md)** — Deep dive into the macOS clipboard landscape.
+- **[Features & Capabilities](docs/FEATURES.md)** — Transforms, triage, search, and cleanup tools.
+- **[Diagnostics & Observability](docs/DIAGNOSTICS.md)** — Network traffic, app logs, hook logs.
+- **[Mobile Companion Architecture](docs/MOBILE_COMPANION_ARCHITECTURE.md)** — iOS/Android plan.
 
 ---
 
