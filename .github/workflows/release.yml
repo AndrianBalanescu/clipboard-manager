@@ -57,15 +57,12 @@ jobs:
       # tarball keeps it simple and honest for v1).
       - name: Package Linux tarball
         run: |
-          cd build/linux/x64/release/bundle
-          tar czf ../../../../clipboard-manager-${{ github.ref_name }}-linux-x64.tar.gz .
-          cd -
-          sha256sum clipboard-manager-${{ github.ref_name }}-linux-x64.tar.gz > clipboard-manager-${{ github.ref_name }}-linux-x64.tar.gz.sha256
-      - name: Add shell wrapper + README into bundle
-        run: |
-          cd build/linux/x64/release/bundle
-          printf '#!/bin/sh\ncd "$(dirname "$0")"\n./clipboard_manager "$@"\n' > run.sh
-          chmod +x run.sh
+          BUNDLE="build/linux/x64/release/bundle"
+          printf '#!/bin/sh\ncd "$(dirname "$0")"\n./clipboard_manager "$@"\n' > "$BUNDLE/run.sh"
+          chmod +x "$BUNDLE/run.sh"
+          tar czf "clipboard-manager-${GITHUB_REF_NAME}-linux-x64.tar.gz" -C "$BUNDLE" .
+          sha256sum "clipboard-manager-${GITHUB_REF_NAME}-linux-x64.tar.gz" | tee "clipboard-manager-${GITHUB_REF_NAME}-linux-x64.tar.gz.sha256"
+          ls -la clipboard-manager-"${GITHUB_REF_NAME}"*
       - uses: actions/upload-artifact@v4
         with:
           name: linux
