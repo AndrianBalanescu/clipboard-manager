@@ -1,0 +1,75 @@
+name: clipboard_manager
+description: A feature-rich clipboard manager app with history, search, tags, and groups.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  pocketbase: ^0.23.0+1
+  provider: ^6.1.1
+  shared_preferences: ^2.2.2
+  intl: ^0.19.0
+  cupertino_icons: ^1.0.6
+  flutter_colorpicker: ^1.0.3
+  flutter_staggered_grid_view: ^0.7.0
+  super_clipboard: ^0.9.1
+  crypto: ^3.0.3
+  path_provider: ^2.1.2
+  path: ^1.9.0
+  http: ^1.2.0
+  image: ^4.2.0
+  flutter_highlight: ^0.7.0
+  highlight: ^0.7.0
+  url_launcher: ^6.2.5
+  hotkey_manager: ^0.2.3
+  file_selector: ^1.1.0
+  file_selector_macos: ^0.9.5
+  file_selector_linux: ^0.9.4
+  file_selector_windows: ^0.9.3+5
+  window_manager: ^0.5.1
+  screen_retriever: ^0.2.1
+  font_awesome_flutter: ^11.0.0
+  desktop_multi_window: ^0.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+  test: ^1.25.0
+
+# Vendored + nil-safe patch of window_manager 0.5.1 (see third_party/window_manager).
+# Upstream force-unwraps registrar.view?.window / _mainWindow on macOS, which
+# raises EXC_BREAKPOINT and kills the app ~1ms into a cold launch. The vendored
+# copy makes those accesses nil-safe and lets the Dart side retry once the window
+# is realized. See lib/main.dart _scheduleWindowConfig for the retry ladder.
+dependency_overrides:
+  window_manager:
+    path: third_party/window_manager
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/pocketbase/pocketbase_darwin_arm64
+    - assets/pocketbase/pocketbase_darwin_amd64
+    - assets/pocketbase/pocketbase_linux_arm64
+    - assets/pocketbase/pocketbase_linux_amd64
+    - assets/pocketbase/pocketbase_windows_arm64.exe
+    - assets/pocketbase/pocketbase_windows_amd64.exe
+  fonts:
+    - family: Ubuntu
+      fonts:
+        - asset: assets/fonts/Ubuntu-Light.ttf
+          weight: 300
+        - asset: assets/fonts/Ubuntu-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Ubuntu-Italic.ttf
+          style: italic
+        - asset: assets/fonts/Ubuntu-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Ubuntu-Bold.ttf
+          weight: 700
+

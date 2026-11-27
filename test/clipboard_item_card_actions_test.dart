@@ -1,0 +1,288 @@
+import 'package:clipboard_manager/models/clipboard_group.dart';
+import 'package:clipboard_manager/models/clipboard_item.dart';
+import 'package:clipboard_manager/models/tag.dart';
+import 'package:clipboard_manager/providers/clipboard_provider.dart';
+import 'package:clipboard_manager/providers/settings_provider.dart';
+import 'package:clipboard_manager/services/clipboard_service.dart';
+import 'package:clipboard_manager/services/pocketbase_service.dart';
+import 'package:clipboard_manager/widgets/clipboard_item_card.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _FakePb extends PocketBaseService {
+  List<Tag> tags = [];
+  List<ClipboardGroup> groups = [];
+  final List<Map<String, dynamic>> itemUpdates = [];
+  final List<Map<String, dynamic>> groupSets = [];
+  final List<Tag> createdTags = [];
+
+  @override
+  Future<void> initialize({String? url, String? dataDir}) async {}
+
+  @override
+  Future<List<Tag>> getTags() async => tags;
+
+  @override
+  Future<Tag> createTag(String name, String color) async {
+    final tag = Tag(
+      id: 'created_${createdTags.length + 1}',
+      name: name,
+      color: color,
+      createdAt: DateTime.now(),
+      updatedAt: DateTime.now(),
+      userId: 'user',
+    );
+    createdTags.add(tag);
+    tags = [...tags, tag];
+    return tag;
+  }
+
+  @override
+  Future<List<ClipboardGroup>> getGroups() async => groups;
+
+  @override
+  Future<void> setItemGroup(String itemId, String? groupId) async {
+    groupSets.add({'id': itemId, 'group': groupId});
+  }
+
+  @override
+  Future<ClipboardItem> updateClipboardItem(
+    String id,
+    Map<String, dynamic> data,
+  ) async {
+    itemUpdates.add({'id': id, ...data});
+    final now = DateTime.now();
+    return ClipboardItem(
+      id: id,
+      text: 'text',
+      tagIds: (data['tag_ids'] as List?)?.cast<String>() ?? const [],
+      createdAt: now,
+      updatedAt: now,
+    );
+  }
+
+  @override
+  Future<List<ClipboardItem>> getClipboardItems({
+    int page = 1,
+    int perPage = 200,
+    String? filter,
+    String? sort,
+    String? search,
+  }) async =>
+      [];
+}
+
+class _FakeClipboard extends ClipboardService {
+  _FakeClipboard(super.pb);
+
+  @override
+  void startMonitoring({Duration interval = const Duration(seconds: 1)}) {}
+
+  @override
+  Future<void> copyToClipboard(String content) async {}
+}
+
+Tag _tag(String id, String name) => Tag(
+      id: id,
+      name: name,
+      color: '#3B82F6',
+      createdAt: DateTime.now(),
+      updatedAt: DateTime.now(),
+      userId: 'user',
+    );
+
+ClipboardItem _item({List<String> tagIds = const [], String? groupId}) {
+  final now = DateTime.now();
+  return ClipboardItem(
+    id: 'item_1',
+    text: 'clipboard text',
+    tagIds: tagIds,
+    groupId: groupId,
+    createdAt: now,
+    updatedAt: now,
+  );
+}
+
+/// Opens the card's tag menu.
+///
+/// The menu route needs a frame plus its entrance animation before its items
+/// exist in the tree, so a single pumpAndSettle can return too early.
+Future<void> _openTagMenu(WidgetTester tester) async {
+  await tester.tap(find.byType(PopupMenuButton<String>).first);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _openGroupMenu(WidgetTester tester) async {
+  await tester.tap(find.byTooltip('Move to workspace'));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  Future<ClipboardProvider> providerFor(_FakePb pb, ClipboardItem item) async {
+    final provider = ClipboardProvider(pb, _FakeClipboard(pb));
+    provider.items.clear();
+    provider.items.add(item);
+    await provider.loadTags();
+    await provider.loadGroups();
+    return provider;
+  }
+
+  Widget wrap(_FakePb pb, ClipboardProvider provider, ClipboardItem item) {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<SettingsProvider>(
+          create: (_) => SettingsProvider(pb),
+        ),
+        ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+      ],
+      child: MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 360,
+            height: 260,
+            child: ClipboardItemCard(
+              item: item,
+              isGridView: true,
+              onCopy: () {},
+              onDetail: () {},
+              onEdit: () {},
+              onDelete: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  testWidgets('card tag menu assigns an existing tag', (tester) async {
+    final pb = _FakePb()..tags = [_tag('tag_skills', 'Skills')];
+    final item = _item();
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await _openTagMenu(tester);
+    await tester.tap(find.byType(PopupMenuItem<String>).first);
+    await tester.pumpAndSettle();
+
+    expect(pb.itemUpdates, hasLength(1));
+    expect(pb.itemUpdates.single['tags_relation'], contains('tag_skills'));
+  });
+
+  testWidgets('card tag menu can create and immediately apply a new tag',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item();
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await _openTagMenu(tester);
+    await tester.tap(find.text('New tag...'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), 'Skills');
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+    await tester.pumpAndSettle();
+
+    expect(pb.createdTags.single.name, 'Skills');
+    expect(pb.itemUpdates, hasLength(1));
+    expect(
+      pb.itemUpdates.single['tags_relation'],
+      contains(pb.createdTags.single.id),
+    );
+  });
+
+  testWidgets('card workspace menu moves the clip and shows the assigned state',
+      (tester) async {
+    final pb = _FakePb()
+      ..groups = [
+        ClipboardGroup(
+          id: 'grp_work',
+          name: 'Client Work',
+          color: '#10B981',
+          createdAt: DateTime.now(),
+          updatedAt: DateTime.now(),
+          userId: 'user',
+        ),
+      ];
+    final item = _item();
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await _openGroupMenu(tester);
+    expect(find.text('Move to workspace'), findsOneWidget);
+    await tester.tap(find.text('Client Work'));
+    await tester.pumpAndSettle();
+
+    expect(pb.groupSets, hasLength(1));
+    expect(pb.groupSets.single['id'], 'item_1');
+    expect(pb.groupSets.single['group'], 'grp_work');
+  });
+
+  testWidgets('card shows an active tag icon when a tag is assigned',
+      (tester) async {
+    final pb = _FakePb()..tags = [_tag('tag_skills', 'Skills')];
+    final item = _item(tagIds: const ['tag_skills']);
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.label), findsOneWidget);
+    expect(find.byIcon(Icons.label_outline), findsNothing);
+  });
+
+  testWidgets('card footer action buttons have uniform width and even spacing',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item();
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    // Right-hand footer icons in order: Tag, Workspace, Dev Tools, Quick Actions, Edit, Delete
+    final orderedIcons = [
+      Icons.label_outline,
+      Icons.folder_outlined,
+      Icons.auto_fix_high_rounded,
+      Icons.bolt_rounded,
+      Icons.edit_outlined,
+      Icons.delete_outline,
+    ];
+
+    final centers = <double>[];
+    for (final icon in orderedIcons) {
+      final finder = find.byIcon(icon);
+      expect(finder, findsOneWidget, reason: 'Footer should show $icon');
+      centers.add(tester.getCenter(finder).dx);
+    }
+
+    // Every adjacent pair of right-side footer buttons must have the exact same
+    // center-to-center horizontal step (20px cell + 2px gap = 22px).
+    final firstStep = centers[1] - centers[0];
+    expect(firstStep, closeTo(22.0, 0.5));
+    for (int i = 1; i < centers.length - 1; i++) {
+      final step = centers[i + 1] - centers[i];
+      expect(
+        step,
+        closeTo(firstStep, 0.5),
+        reason: 'Spacing between button $i and ${i + 1} must be uniform',
+      );
+    }
+  });
+}

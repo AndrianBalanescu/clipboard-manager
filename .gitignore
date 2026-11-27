@@ -1,0 +1,81 @@
+# PocketBase
+assets/pocketbase/
+macos/
+pb_data/
+db/pb_data/
+*.db
+*.db-shm
+*.db-wal
+
+# Environment files (keep .env.example, ignore actual .env)
+.env
+.env.local
+.env.*.local
+
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+/build/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+
+# Memrize local memory (per-project)
+.memrize/memrize.db
+.memrize/*.db-wal
+.memrize/*.db-shm
+
+# Agent caches — local-only, never tracked
+.cursor/
+.memrize/
+.flint
+.flint/
+.fastembed_cache/
+
+# Internal / auto-generated docs (kept local, never published)
+INDEX.md
+variant-b-pierdut.md
+docs/research/
+
+# Generated codebase-memory metadata
+.audit_meta/

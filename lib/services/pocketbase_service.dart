@@ -1,0 +1,1156 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:path/path.dart' as path;
+import 'package:pocketbase/pocketbase.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:http/http.dart' as http;
+import '../models/clipboard_item.dart';
+import '../models/clipboard_group.dart';
+import 'diagnostics_service.dart';
+import '../models/tag.dart';
+import '../models/custom_prompt.dart';
+import '../models/snippet.dart';
+import '../utils/ai_constants.dart';
+import '../utils/recent_content_ring.dart';
+
+class PocketBaseService {
+  /// Default API base URL. Can be overridden with PB_URL (the dev app points
+  /// at the production PocketBase instance that owns the database).
+  static String get _defaultUrl =>
+      Platform.environment['PB_URL'] ?? 'http://127.0.0.1:8099';
+  // Admin email - can be overridden via PB_SUPERUSER_EMAIL env var
+  static const String _defaultAdminEmail = 'admin@clipboard.local';
+  String _adminEmail = '';
+  String _adminPassword = ''; // loaded from .pb_admin_pass at init time
+
+  late final PocketBase _pb;
+  String _baseUrl = _defaultUrl;
+  bool _initialized = false;
+  int _authRetries = 0;
+  String? _adminPasswordFile;
+  _AuthState _authState = _AuthState.unknown;
+
+  /// Whether superuser auth succeeded (collection reads/writes work either way).
+  bool get isAuthenticated => _authState == _AuthState.ok;
+
+  PocketBase get client => _pb;
+  String get baseUrl => _baseUrl;
+
+  /// Marks the service usable even when authentication failed.
+  ///
+  /// The collection rules for the app's own collections are public, so reads
+  /// and writes still work; only superuser-only calls would fail. Auth is
+  /// retried lazily whenever a call goes through unauthenticated.
+  void _markInitialized() {
+    _initialized = true;
+    _authRetries = 0;
+  }
+
+  /// Re-reads the per-install password and retries superuser auth once the
+  /// server is confirmed reachable. Self-heals the desync where the account
+  /// exists but `.pb_admin_pass` holds a stale password (or was missing).
+  Future<void> _reauthenticate() async {
+    if (_authRetries >= 3) return;
+    _authRetries++;
+    if (_authState == _AuthState.failed) {
+      print('ℹ️ Retrying PocketBase superuser auth '
+          '(attempt $_authRetries)...');
+    }
+    try {
+      await _pb
+          .collection('_superusers')
+          .authWithPassword(_adminEmail, _adminPassword);
+      _authState = _AuthState.ok;
+      _markInitialized();
+      print('✅ Authenticated as admin superuser');
+    } catch (e) {
+      _authState = _AuthState.failed;
+      print('⚠️ PocketBase superuser auth failed: $e');
+      print('   The app keeps working (collection rules are public); only '
+          'superuser-only calls need it.');
+    }
+  }
+
+  Future<void> initialize({String? url, String? dataDir}) async {
+    if (_initialized) return;
+
+    _baseUrl = url ?? _defaultUrl;
+    _pb = PocketBase(_baseUrl);
+
+    // Load admin email from environment
+    _adminEmail = Platform.environment['PB_SUPERUSER_EMAIL'] ?? _defaultAdminEmail;
+
+    // Load the per-install admin password written by PocketBaseManager.
+    if (dataDir != null) {
+      _adminPasswordFile = path.join(dataDir, '.pb_admin_pass');
+      try {
+        final passFile = File(_adminPasswordFile!);
+        if (await passFile.exists()) {
+          _adminPassword = (await passFile.readAsString()).trim();
+        }
+      } catch (_) {}
+    }
+
+    // Auto-authenticate as admin superuser. The server may still be booting
+    // (this runs during app startup), so retry a few times before giving up
+    // instead of silently running unauthenticated for the whole session —
+    // that is what made settings writes fail with "Failed to authenticate".
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        await _pb
+            .collection('_superusers')
+            .authWithPassword(_adminEmail, _adminPassword)
+            .timeout(const Duration(seconds: 3));
+        _authState = _AuthState.ok;
+        _markInitialized();
+        print('✅ Authenticated as admin superuser');
+        return;
+      } catch (e) {
+        if (attempt == 2) {
+          _authState = _AuthState.failed;
+          print('⚠️ PocketBase superuser auth failed: $e');
+          print('   The app keeps working (collection rules are public); '
+              'settings can still be saved.');
+        } else if (_looksLikeConnectionRefused(e)) {
+          // Nothing is listening: waiting a few hundred ms cannot fix a dead
+          // server, and retrying here used to stall app startup for seconds.
+          // The self-heal loop restarts the server and calls reconnect().
+          print('   PocketBase is not reachable yet; continuing without '
+              'auth and retrying after the server is up.');
+          break;
+        } else {
+          // Most common fixable cause: the server is still booting.
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+        }
+      }
+    }
+
+    _initialized = true;
+  }
+
+  /// Reinitialize client (e.g. after a connection drop or server restart)
+  Future<void> reinitialize() async {
+    _initialized = false;
+    await initialize(url: _baseUrl);
+  }
+
+  // Clipboard Items - Use hooks API endpoints for POST/DELETE, standard API for GET
+  Future<List<ClipboardItem>> getClipboardItems({
+    int page = 1,
+    int perPage = 200,
+    String? filter,
+    String? sort,
+    String? search,
+  }) async {
+    if (!_initialized) await initialize();
+
+    // Use PocketBase's standard collection API for reading (more reliable than hooks)
+    try {
+      // No user filtering - all clipboard items are shared
+      String? finalFilter = filter;
+
+      // Add search filter if provided
+      if (search != null && search.isNotEmpty) {
+        final escapedQuery = search.replaceAll("'", "\\'");
+        final searchFilter =
+            "(text ~ '$escapedQuery' || json ~ '$escapedQuery')";
+        if (finalFilter != null && finalFilter.isNotEmpty) {
+          finalFilter = "$finalFilter && $searchFilter";
+        } else {
+          finalFilter = searchFilter;
+        }
+      }
+
+      final result = await _pb.collection('clipboard').getList(
+            page: page,
+            perPage: perPage,
+            filter: finalFilter,
+            sort: sort ?? '-created_at',
+          );
+
+      // Parse records safely - skip any that fail
+      final items = <ClipboardItem>[];
+      for (final record in result.items) {
+        try {
+          items.add(ClipboardItem.fromRecord(record));
+        } catch (e) {
+          print('Skipping record ${record.id} due to error: $e');
+          // Continue to next record
+        }
+      }
+
+      return items;
+    } catch (e) {
+      print('Error fetching clipboard items: $e');
+      rethrow;
+    }
+  }
+
+  Future<ClipboardItem> createClipboardItem(String content,
+      {List<String>? tagIds, String? groupId, String? sourceApp}) async {
+    if (!_initialized) await initialize();
+
+    // Use hooks endpoint for creation (handles duplicates, normalization, AI analysis)
+    // PocketBase SDK automatically adds auth headers
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+    };
+
+    // Hook expects 'content' field, not 'text'
+    final bodyMap = <String, dynamic>{
+      'content': content,
+      if (tagIds != null && tagIds.isNotEmpty) 'tags_relation': tagIds,
+      if (groupId != null) 'group': groupId,
+      if (sourceApp != null && sourceApp.isNotEmpty) 'source_app': sourceApp,
+    };
+
+    try {
+      // PocketBase send() returns data directly on success, throws on error
+      // Note: Hook expects 'content' field, not 'text'
+      final responseData = await _pb.send(
+        '/api/clipboard',
+        method: 'POST',
+        headers: headers,
+        body: bodyMap,
+      ) as Map<String, dynamic>;
+
+      final recordId = responseData['id'] as String;
+
+      // Fetch the created record to return full ClipboardItem
+      try {
+        final record = await _pb.collection('clipboard').getOne(recordId);
+        return ClipboardItem.fromRecord(record);
+      } catch (e) {
+        print('Error parsing created record, but item was saved: $e');
+        // Return minimal item - the record was created successfully
+        return ClipboardItem(
+          id: recordId,
+          text: content,
+          createdAt: DateTime.now(),
+          updatedAt: DateTime.now(),
+        );
+      }
+    } catch (e) {
+      print('Error creating clipboard item via hooks: $e');
+      print('Request body: ${jsonEncode(bodyMap)}');
+      print('Headers: $headers');
+      rethrow;
+    }
+  }
+
+  /// Create a clipboard item with an image file (for screenshots)
+  Future<ClipboardItem> createClipboardItemWithImage(
+      Uint8List imageData, String filename) async {
+    if (!_initialized) await initialize();
+
+    try {
+      // Use the hooks endpoint with multipart form data
+      final uri = Uri.parse('$_baseUrl/api/clipboard');
+
+      final request = http.MultipartRequest('POST', uri);
+
+      // Add auth header if authenticated
+      if (_pb.authStore.isValid) {
+        request.headers['Authorization'] = _pb.authStore.token;
+      }
+
+      // Add the file
+      request.files.add(http.MultipartFile.fromBytes(
+        'file',
+        imageData,
+        filename: filename,
+      ));
+
+      final response = await DiagnosticsService.instance.trackRequest(
+        'POST',
+        uri,
+        note: 'image upload ($filename)',
+        requestBody: '${imageData.length} bytes',
+        send: () async {
+          final streamed = await request.send();
+          return http.Response.fromStream(streamed);
+        },
+      );
+
+      if (response.statusCode == 200) {
+        final responseData = jsonDecode(response.body) as Map<String, dynamic>;
+        final recordId = responseData['id'] as String;
+
+        // Fetch the created record
+        try {
+          final record = await _pb.collection('clipboard').getOne(recordId);
+          return ClipboardItem.fromRecord(record);
+        } catch (e) {
+          print('Error fetching created image record: $e');
+          return ClipboardItem(
+            id: recordId,
+            text: '',
+            file: filename,
+            createdAt: DateTime.now(),
+            updatedAt: DateTime.now(),
+          );
+        }
+      } else {
+        print('Error response: ${response.statusCode} - ${response.body}');
+        throw Exception('Failed to upload image: ${response.statusCode}');
+      }
+    } catch (e) {
+      print('Error creating clipboard item with image: $e');
+      rethrow;
+    }
+  }
+
+  Future<ClipboardItem> getClipboardItem(String id) async {
+    if (!_initialized) await initialize();
+    final record = await _pb.collection('clipboard').getOne(id);
+    return ClipboardItem.fromRecord(record);
+  }
+
+  Future<ClipboardItem> updateClipboardItem(
+      String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('clipboard').update(id, body: data);
+    return ClipboardItem.fromRecord(record);
+  }
+
+  String buildFileUrl({
+    required String collectionId,
+    required String recordId,
+    required String filename,
+  }) {
+    final trimmedBase = _baseUrl.endsWith('/')
+        ? _baseUrl.substring(0, _baseUrl.length - 1)
+        : _baseUrl;
+    return '$trimmedBase/api/files/$collectionId/$recordId/$filename';
+  }
+
+  Future<void> deleteClipboardItem(String id) async {
+    if (!_initialized) await initialize();
+
+    try {
+      // Prefer hooks endpoint (handles any custom logic)
+      await _pb.send('/api/clipboard/$id', method: 'DELETE');
+      return;
+    } catch (e) {
+      final err = e.toString();
+      print('Hook delete failed, falling back to collection delete: $err');
+      try {
+        // Fallback to standard collection delete
+        await _pb.collection('clipboard').delete(id);
+        return;
+      } catch (e2) {
+        print('Fallback collection delete failed: $e2');
+        rethrow;
+      }
+    }
+  }
+
+  /// Delete clipboard items older than [days] days.
+  /// Returns the number of items deleted. 0 = keep forever.
+  /// Uses a filter on the 'created' field with batch delete via hooks.
+  Future<int> deleteClipboardItemsOlderThan(int days) async {
+    if (!_initialized) await initialize();
+    if (days <= 0) return 0;
+
+    final cutoff =
+        DateTime.now().subtract(Duration(days: days)).toIso8601String();
+
+    try {
+      // Fetch IDs for items older than the cutoff
+      final result = await _pb.collection('clipboard').getList(
+            perPage: 500,
+            filter: 'created_at < "$cutoff"',
+            sort: 'created_at',
+            fields: 'id',
+          );
+
+      if (result.items.isEmpty) return 0;
+
+      // Delete in batches — the hooks endpoint supports batch POST
+      // (see db/pb_hooks/main.pb.js)
+      final ids = result.items.map((r) => r.id).toList();
+      try {
+        await _pb.send(
+          '/api/clipboard/batch-delete',
+          method: 'POST',
+          body: {'ids': ids},
+        );
+      } catch (_) {
+        // Fallback: delete one-by-one if batch endpoint isn't available
+        for (final id in ids) {
+          try {
+            await _pb.collection('clipboard').delete(id);
+          } catch (e) {
+            print('Retention cleanup: failed to delete $id: $e');
+          }
+        }
+      }
+      print('Retention cleanup: deleted ${ids.length} items older than $days days');
+      return ids.length;
+    } catch (e) {
+      print('Retention cleanup error: $e');
+      return 0;
+    }
+  }
+
+  /// Find and delete duplicate clipboard items, keeping the most recently
+  /// updated copy of each. Returns the number of duplicates removed.
+  ///
+  /// Two items are considered duplicates when their normalized text content
+  /// matches (whitespace-insensitive, same logic as RecentContentRing).
+  /// Image-only items (no text) are compared by file hash.
+  ///
+  /// NP1 from research: "Deduplication of clipboard items — HIGH demand,
+  /// easy to solve" (Maccy #1445).
+  Future<int> deduplicateHistory() async {
+    if (!_initialized) await initialize();
+
+    // Fetch all items sorted by most-recently-updated first.
+    // The first occurrence of each normalized content is the keeper.
+    final allItems = await getClipboardItems(sort: '-updated', perPage: 500);
+    if (allItems.length < 2) return 0;
+
+    final seen = <String, String>{}; // normalized content -> keeper id
+    final dupesToDelete = <String>[];
+
+    for (final item in allItems) {
+      final text = item.displayContent;
+      if (text.isEmpty) continue;
+
+      final norm = RecentContentRing.normalize(text);
+      if (norm.isEmpty) continue;
+
+      if (seen.containsKey(norm)) {
+        // Duplicate — mark for deletion
+        dupesToDelete.add(item.id);
+      } else {
+        seen[norm] = item.id;
+      }
+    }
+
+    if (dupesToDelete.isEmpty) return 0;
+
+    // Batch-delete duplicates via hooks endpoint, fallback to one-by-one
+    try {
+      await _pb.send(
+        '/api/clipboard/batch-delete',
+        method: 'POST',
+        body: {'ids': dupesToDelete},
+      );
+    } catch (_) {
+      for (final id in dupesToDelete) {
+        try {
+          await _pb.collection('clipboard').delete(id);
+        } catch (e) {
+          print('Dedup: failed to delete $id: $e');
+        }
+      }
+    }
+
+    print('Dedup: removed ${dupesToDelete.length} duplicate items');
+    return dupesToDelete.length;
+  }
+
+  Future<List<ClipboardItem>> searchClipboardItems(String query) async {
+    if (!_initialized) await initialize();
+
+    // Use standard API with search filter
+    return await getClipboardItems(
+      search: query,
+      sort: '-created_at',
+    );
+  }
+
+  // Tags
+  Future<List<Tag>> getTags() async {
+    if (!_initialized) await initialize();
+
+    final result = await _pb.collection('tags').getList(
+          sort: 'name',
+        );
+
+    return result.items.map((record) => Tag.fromRecord(record)).toList();
+  }
+
+  Future<Tag> createTag(String name, String color) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('tags').create(
+      body: {
+        'name': name,
+        'color': color,
+      },
+    );
+
+    return Tag.fromRecord(record);
+  }
+
+  Future<Tag> updateTag(String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('tags').update(id, body: data);
+    return Tag.fromRecord(record);
+  }
+
+  Future<void> deleteTag(String id) async {
+    if (!_initialized) await initialize();
+    await _pb.collection('tags').delete(id);
+  }
+
+  // Groups
+  Future<List<ClipboardGroup>> getGroups() async {
+    if (!_initialized) await initialize();
+
+    final result = await _pb.collection('groups').getList(
+          sort: 'name',
+        );
+
+    return result.items
+        .map((record) => ClipboardGroup.fromRecord(record))
+        .toList();
+  }
+
+  Future<ClipboardGroup> createGroup(
+      String name, String color, String description) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('groups').create(
+      body: {
+        'name': name,
+        'color': color,
+        'description': description,
+      },
+    );
+
+    return ClipboardGroup.fromRecord(record);
+  }
+
+  Future<ClipboardGroup> updateGroup(
+      String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('groups').update(id, body: data);
+    return ClipboardGroup.fromRecord(record);
+  }
+
+  Future<void> deleteGroup(String id) async {
+    if (!_initialized) await initialize();
+    await _pb.collection('groups').delete(id);
+  }
+
+  Future<void> setItemGroup(String itemId, String? groupId) async {
+    if (!_initialized) await initialize();
+
+    await _pb.collection('clipboard').update(
+      itemId,
+      body: {'group': groupId},
+    );
+  }
+
+  // Custom Prompts
+  Future<List<CustomPrompt>> getCustomPrompts() async {
+    if (!_initialized) await initialize();
+
+    final result = await _pb.collection('user_prompts').getList(
+          sort: 'name',
+        );
+
+    return result.items
+        .map((record) => CustomPrompt.fromRecord(record))
+        .toList();
+  }
+
+  Future<CustomPrompt> createCustomPrompt({
+    required String name,
+    required String promptText,
+    required String fieldName,
+    String responseFormat = 'json',
+    bool enabled = true,
+  }) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('user_prompts').create(
+      body: {
+        'name': name,
+        'prompt_text': promptText,
+        'field_name': fieldName,
+        'response_format': responseFormat,
+        'enabled': enabled,
+      },
+    );
+
+    return CustomPrompt.fromRecord(record);
+  }
+
+  Future<CustomPrompt> updateCustomPrompt(
+      String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+
+    final record = await _pb.collection('user_prompts').update(id, body: data);
+    return CustomPrompt.fromRecord(record);
+  }
+
+  Future<void> deleteCustomPrompt(String id) async {
+    if (!_initialized) await initialize();
+    await _pb.collection('user_prompts').delete(id);
+  }
+
+  Future<void> triggerCustomPrompt(
+      String clipboardItemId, String customPromptId) async {
+    if (!_initialized) await initialize();
+
+    try {
+      await _pb.send(
+        '/api/clipboard/$clipboardItemId/trigger-custom-prompt',
+        method: 'POST',
+        body: {'prompt_id': customPromptId},
+      );
+    } catch (e) {
+      print('Error triggering custom prompt: $e');
+      rethrow;
+    }
+  }
+
+  // Built-in AI Prompt Overrides (stored locally via SharedPreferences)
+  // These override the default prompts in pb_hooks/utils.js
+  Future<void> saveBuiltInPromptOverride(
+      String promptType, String promptText) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('ai_prompt_override_$promptType', promptText);
+  }
+
+  Future<String?> getBuiltInPromptOverride(String promptType) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('ai_prompt_override_$promptType');
+  }
+
+  Future<void> clearBuiltInPromptOverride(String promptType) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('ai_prompt_override_$promptType');
+  }
+
+  // ============================================================
+  // App Settings (stored in PocketBase app_settings collection)
+  // ============================================================
+
+  /// Get all app settings as a map
+  /// Re-reads the per-install password and retries superuser auth. Called
+  /// after PocketBase is (re)started so the cached session cannot drift from
+  /// the live account.
+  Future<void> reconnect() async {
+    _authRetries = 0;
+    if (_adminPasswordFile != null) {
+      try {
+        final passFile = File(_adminPasswordFile!);
+        if (await passFile.exists()) {
+          _adminPassword = (await passFile.readAsString()).trim();
+        }
+      } catch (_) {}
+    }
+    await _reauthenticate();
+  }
+
+  /// Runs [action] through the PocketBase SDK, transparently re-authenticating
+  /// once when a request fails because the superuser session is missing or the
+  /// password drifted. This is the guard that makes "settings don't save"
+  /// self-healing instead of permanent.
+  Future<T> _withAuth<T>(Future<T> Function() action) async {
+    try {
+      return await action();
+    } catch (e) {
+      if (!_looksLikeAuthError(e)) rethrow;
+      await _reauthenticate();
+      return await action();
+    }
+  }
+
+  static bool _looksLikeConnectionRefused(Object error) {
+    final text = error.toString().toLowerCase();
+    return text.contains('connection refused') ||
+        text.contains('socketexception') ||
+        (error is ClientException && error.isAbort);
+  }
+
+  static bool _looksLikeAuthError(Object error) {
+    // Prefer the SDK's typed status code; fall back to the message because
+    // PocketBase returns 403 "missing or incorrect credentials" for a stale
+    // superuser session (and 403 for rule failures, which we retry once too).
+    if (_looksLikeConnectionRefused(error)) return false;
+    if (error is ClientException) {
+      final code = error.statusCode;
+      if (code == 401 || code == 403) return true;
+    }
+    final text = error.toString().toLowerCase();
+    return text.contains('403') ||
+        text.contains('401') ||
+        text.contains('unauthorized') ||
+        text.contains('missing or incorrect credentials') ||
+        text.contains('failed to authenticate');
+  }
+
+  Future<Map<String, dynamic>> getAppSettings() async {
+    if (!_initialized) await initialize();
+
+    try {
+      final result = await DiagnosticsService.instance.trackTask(
+        'PocketBase GET app_settings',
+        () => _withAuth(
+          () => _pb.collection('app_settings').getFullList(
+                batch: 500,
+                // NOTE: app_settings was created without the default `created`
+                // column (see migration 1733780000), so sorting by it returns
+                // ZERO rows and made every settings save fail with
+                // "validation_not_unique" (app thought the record was missing).
+                // `key` is the unique natural key — sort by that instead.
+                sort: 'key',
+              ),
+        ),
+      );
+      final settings = <String, dynamic>{};
+
+      for (final record in result) {
+        final key = record.get<String>('key');
+        final value = record.get<dynamic>('value');
+        if (key.isNotEmpty) {
+          settings[key] = value;
+        }
+      }
+
+      return settings;
+    } catch (e) {
+      print('Error fetching app settings: $e');
+      DiagnosticsService.instance.error(
+        'pocketbase',
+        'Failed to read app_settings',
+        error: e,
+      );
+      // Return default settings if collection doesn't exist
+      return {
+        'ai_enabled': true,
+        'ai_provider': AIConstants.defaultProvider,
+        'openrouter_api_key': '',
+        'ai_model': AIConstants.defaultModel,
+        'ai_tasks_enabled': {
+          'ai_tags': true,
+        },
+        'prompt_ai_tags': '',
+      };
+    }
+  }
+
+  /// Get a single app setting by key
+  Future<dynamic> getAppSetting(String key) async {
+    if (!_initialized) await initialize();
+
+    try {
+      final record = await _pb.collection('app_settings').getFirstListItem(
+            'key = "$key"',
+          );
+      return record.get<dynamic>('value');
+    } catch (e) {
+      print('Error fetching app setting "$key": $e');
+      return null;
+    }
+  }
+
+  /// Update or create an app setting
+  Future<void> updateAppSetting(String key, dynamic value) async {
+    if (!_initialized) await initialize();
+
+    try {
+      // Try to find existing record
+      final existingRecords = await DiagnosticsService.instance.trackTask(
+        'PocketBase FILTER app_settings key=$key',
+        () => _withAuth(
+          () => _pb.collection('app_settings').getFullList(
+                filter: 'key = "$key"',
+                // `created` doesn't exist on this table — sorting by it returns
+                // 0 rows and the update path wrongly falls through to CREATE,
+                // which then fails on the unique index. `key` is unique.
+                sort: 'key',
+              ),
+        ),
+      );
+
+      if (existingRecords.isNotEmpty) {
+        // Update the newest record for this key.
+        await _withAuth(
+          () => _pb.collection('app_settings').update(
+            existingRecords.first.id,
+            body: {'value': value},
+          ),
+        );
+        // Self-healing: the collection index that should make `key` unique was
+        // not applied on databases created before it existed, so older builds
+        // (and races between the two window engines) could leave duplicates
+        // behind. A duplicate must never be able to resurrect a stale value,
+        // so collapse them here instead of waiting for a migration.
+        if (existingRecords.length > 1) {
+          print('🧹 Collapsing ${existingRecords.length} duplicate '
+              '"$key" app_settings records');
+          for (final duplicate in existingRecords.skip(1)) {
+            try {
+              await _withAuth(
+                  () => _pb.collection('app_settings').delete(duplicate.id));
+            } catch (e) {
+              print('⚠️ Could not delete duplicate "$key": $e');
+            }
+          }
+        }
+      } else {
+        // Create new record
+        await _withAuth(
+          () => _pb.collection('app_settings').create(
+            body: {
+              'key': key,
+              'value': value,
+            },
+          ),
+        );
+      }
+    } catch (e) {
+      print('Error updating app setting "$key": $e');
+      DiagnosticsService.instance.error(
+        'pocketbase',
+        'Failed to write app_settings key=$key',
+        error: e,
+      );
+      rethrow;
+    }
+  }
+
+  /// Delete an app setting
+  Future<void> deleteAppSetting(String key) async {
+    if (!_initialized) await initialize();
+
+    try {
+      final records = await _pb.collection('app_settings').getFullList(
+            filter: 'key = "$key"',
+          );
+
+      for (final record in records) {
+        await _pb.collection('app_settings').delete(record.id);
+      }
+    } catch (e) {
+      print('Error deleting app setting "$key": $e');
+      rethrow;
+    }
+  }
+
+  // ============================================================
+  // Server-side logs (PocketBase hooks -> app_logs collection)
+  // ============================================================
+
+  /// Reads the most recent server-side log records written by the hooks
+  /// (`logServerEvent` in db/pb_hooks/utils.js), newest first. Returns an
+  /// empty list when the collection does not exist yet (migration pending),
+  /// because a missing diagnostics table must never break the app.
+  Future<List<Map<String, dynamic>>> getAppLogs({int limit = 100}) async {
+    if (!_initialized) await initialize();
+    try {
+      final result = await DiagnosticsService.instance.trackTask(
+        'PocketBase GET app_logs',
+        () => _withAuth(
+          () => _pb.collection('app_logs').getList(
+                page: 1,
+                perPage: limit < 1 ? 1 : (limit > 500 ? 500 : limit),
+                sort: '-created_at',
+              ),
+        ),
+      );
+      return result.items.map(_appLogToJson).toList();
+    } catch (e) {
+      DiagnosticsService.instance.debug(
+          'pocketbase', 'app_logs not readable yet: $e');
+      return [];
+    }
+  }
+
+  /// Subscribes to newly created server-side log records and returns the
+  /// unsubscribe callback for the caller to keep.
+  Future<UnsubscribeFunc> subscribeAppLogs(
+    void Function(Map<String, dynamic> record) onRecord,
+  ) async {
+    if (!_initialized) await initialize();
+    final subscription = await _pb.collection('app_logs').subscribe('*', (e) {
+      if (e.action != 'create') return;
+      final record = e.record;
+      if (record == null) return;
+      try {
+        onRecord(_appLogToJson(record));
+      } catch (err) {
+        DiagnosticsService.instance
+            .debug('pocketbase', 'app_logs realtime mapping failed: $err');
+      }
+    });
+    return subscription;
+  }
+
+  static Map<String, dynamic> _appLogToJson(RecordModel record) => {
+        'id': record.id,
+        'level': record.get<String>('level'),
+        'tag': record.get<String>('tag'),
+        'message': record.get<String>('message'),
+        'details': record.get<String>('details'),
+        'created_at': record.get<String>('created_at'),
+      };
+
+  // ============================================================
+  // AI Models (stored in PocketBase ai_models collection)
+  // ============================================================
+
+  /// Get all enabled AI models from the collection
+  Future<List<Map<String, dynamic>>> getAIModels({String? provider}) async {
+    if (!_initialized) await initialize();
+
+    try {
+      String filter = 'enabled = true';
+      if (provider != null && provider.isNotEmpty) {
+        filter = '$filter && provider = "$provider"';
+      }
+
+      final result = await DiagnosticsService.instance.trackTask(
+        'PocketBase GET ai_models',
+        () => _withAuth(
+          () => _pb.collection('ai_models').getFullList(
+                filter: filter,
+                sort: 'provider,name',
+              ),
+        ),
+      );
+
+      return result
+          .map((record) => {
+                'id': record.get<String>('model_id'),
+                'name': record.get<String>('name'),
+                'provider': record.get<String>('provider'),
+                'supportsImages': record.get<bool>('supports_images'),
+                'isFree': record.get<bool>('is_free'),
+                'isDefault': record.get<bool>('is_default'),
+                'endpoint': record.get<String>('endpoint'),
+              })
+          .toList();
+    } catch (e) {
+      print('Error fetching AI models: $e');
+      DiagnosticsService.instance.error(
+        'pocketbase',
+        'Failed to read ai_models catalog',
+        error: e,
+      );
+      // Return empty list if collection doesn't exist yet
+      return [];
+    }
+  }
+
+  /// Create a new AI model
+  Future<Map<String, dynamic>> createAIModel({
+    required String provider,
+    required String modelId,
+    required String name,
+    required String endpoint,
+    bool isDefault = false,
+    bool supportsImages = false,
+    bool isFree = false,
+    bool enabled = true,
+  }) async {
+    if (!_initialized) await initialize();
+
+    try {
+      // If this is set as default, unset other defaults for this provider
+      if (isDefault) {
+        final existingDefaults = await _pb.collection('ai_models').getFullList(
+              filter: 'provider = "$provider" && is_default = true',
+            );
+        for (final record in existingDefaults) {
+          await _pb.collection('ai_models').update(
+            record.id,
+            body: {'is_default': false},
+          );
+        }
+      }
+
+      final record = await _pb.collection('ai_models').create(
+        body: {
+          'provider': provider,
+          'model_id': modelId,
+          'name': name,
+          'endpoint': endpoint,
+          'is_default': isDefault,
+          'supports_images': supportsImages,
+          'is_free': isFree,
+          'enabled': enabled,
+        },
+      );
+
+      return {
+        'id': record.get<String>('model_id'),
+        'name': record.get<String>('name'),
+        'provider': record.get<String>('provider'),
+        'supportsImages': record.get<bool>('supports_images'),
+        'isFree': record.get<bool>('is_free'),
+        'isDefault': record.get<bool>('is_default'),
+        'endpoint': record.get<String>('endpoint'),
+      };
+    } catch (e) {
+      print('Error creating AI model: $e');
+      rethrow;
+    }
+  }
+
+  /// Update an AI model
+  Future<Map<String, dynamic>> updateAIModel(
+      String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+
+    try {
+      // Find record by model_id (not collection id)
+      final records = await _pb.collection('ai_models').getFullList(
+            filter: 'model_id = "$id"',
+          );
+
+      if (records.isEmpty) {
+        throw Exception('AI model not found: $id');
+      }
+
+      final record = records.first;
+
+      // If setting as default, unset other defaults for this provider
+      if (data['is_default'] == true) {
+        final provider = record.get<String>('provider');
+        final existingDefaults = await _pb.collection('ai_models').getFullList(
+              filter:
+                  'provider = "$provider" && is_default = true && id != "${record.id}"',
+            );
+        for (final existing in existingDefaults) {
+          await _pb.collection('ai_models').update(
+            existing.id,
+            body: {'is_default': false},
+          );
+        }
+      }
+
+      // Map Flutter field names to PocketBase field names
+      final updateData = <String, dynamic>{};
+      if (data.containsKey('supportsImages')) {
+        updateData['supports_images'] = data['supportsImages'];
+      }
+      if (data.containsKey('isFree')) {
+        updateData['is_free'] = data['isFree'];
+      }
+      if (data.containsKey('isDefault')) {
+        updateData['is_default'] = data['isDefault'];
+      }
+      if (data.containsKey('name')) {
+        updateData['name'] = data['name'];
+      }
+      if (data.containsKey('enabled')) {
+        updateData['enabled'] = data['enabled'];
+      }
+      if (data.containsKey('endpoint')) {
+        updateData['endpoint'] = data['endpoint'];
+      }
+
+      final updated = await _pb.collection('ai_models').update(
+            record.id,
+            body: updateData,
+          );
+
+      return {
+        'id': updated.get<String>('model_id'),
+        'name': updated.get<String>('name'),
+        'provider': updated.get<String>('provider'),
+        'supportsImages': updated.get<bool>('supports_images'),
+        'isFree': updated.get<bool>('is_free'),
+        'isDefault': updated.get<bool>('is_default'),
+        'endpoint': updated.get<String>('endpoint'),
+      };
+    } catch (e) {
+      print('Error updating AI model: $e');
+      rethrow;
+    }
+  }
+
+  /// Delete an AI model
+  Future<void> deleteAIModel(String modelId) async {
+    if (!_initialized) await initialize();
+
+    try {
+      final records = await _pb.collection('ai_models').getFullList(
+            filter: 'model_id = "$modelId"',
+          );
+
+      for (final record in records) {
+        await _pb.collection('ai_models').delete(record.id);
+      }
+    } catch (e) {
+      print('Error deleting AI model: $e');
+      rethrow;
+    }
+  }
+
+  // ── Snippets ──
+
+  Future<List<Snippet>> getSnippets({String? category}) async {
+    if (!_initialized) await initialize();
+    String? filter;
+    if (category != null && category.isNotEmpty) {
+      final escaped = category.replaceAll("'", "\\'");
+      filter = "category = '$escaped'";
+    }
+    final result = await _pb.collection('snippets').getList(
+          perPage: 200,
+          sort: 'title',
+          filter: filter,
+        );
+    return result.items.map((r) => Snippet.fromRecord(r)).toList();
+  }
+
+  Future<Snippet> createSnippet({
+    required String title,
+    required String content,
+    String category = 'General',
+    String? shortcut,
+  }) async {
+    if (!_initialized) await initialize();
+    final record = await _pb.collection('snippets').create(body: {
+      'title': title,
+      'content': content,
+      'category': category,
+      if (shortcut != null && shortcut.isNotEmpty) 'shortcut': shortcut,
+    });
+    return Snippet.fromRecord(record);
+  }
+
+  Future<Snippet> updateSnippet(String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+    final record = await _pb.collection('snippets').update(id, body: data);
+    return Snippet.fromRecord(record);
+  }
+
+  Future<void> deleteSnippet(String id) async {
+    if (!_initialized) await initialize();
+    await _pb.collection('snippets').delete(id);
+  }
+
+  /// Updates a single JSON field on a clipboard record without overwriting
+  /// other fields. Used by Jev Triage to store classification results.
+  Future<void> updateRecordField(
+    String recordId,
+    String field,
+    Map<String, dynamic> data,
+  ) async {
+    if (!_initialized) await initialize();
+    // Fetch existing record to merge fields
+    final record = await _pb.collection('clipboard').getOne(recordId);
+    final existingAi = record.get('ai') as Map<String, dynamic>? ?? {};
+    existingAi.addAll(data);
+    await _pb
+        .collection('clipboard')
+        .update(recordId, body: {'ai': existingAi});
+  }
+}
+
+/// Superuser auth state for the PocketBase client.
+enum _AuthState { unknown, ok, failed }

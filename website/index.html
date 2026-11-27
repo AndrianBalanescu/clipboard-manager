@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clipboard Manager — local-first clipboard for developers</title>
+<meta name="description" content="A fast, local-first clipboard manager with AI triage, code transforms, and secret redaction. Embedded PocketBase, no cloud, no telemetry.">
+<style>
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --accent: #6cb6ff;
+    --card: #161b22; --border: #30363d; --green: #3fb950;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --accent: #0969da; --card: #f6f8fa; --border: #d0d7de; --green: #1a7f37; }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 0 24px; }
+  header { padding: 40px 0 24px; }
+  header h1 { font-size: 2.2rem; letter-spacing: -0.02em; }
+  header .tagline { color: var(--muted); margin-top: 8px; font-size: 1.1rem; }
+  .badges { margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge { border: 1px solid var(--border); border-radius: 999px; padding: 2px 12px; font-size: .8rem; color: var(--muted); }
+  .badge.ok { color: var(--green); border-color: var(--green); }
+  .cta { margin-top: 28px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn { display: inline-block; padding: 10px 22px; border-radius: 8px; text-decoration: none; font-weight: 600; border: 1px solid var(--border); color: var(--fg); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:hover { opacity: .9; }
+  section { padding: 36px 0; border-top: 1px solid var(--border); }
+  section h2 { font-size: 1.4rem; margin-bottom: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+  .card h3 { font-size: 1rem; margin-bottom: 6px; }
+  .card p { color: var(--muted); font-size: .92rem; }
+  table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .yes { color: var(--green); font-weight: 600; }
+  .part { color: #d29922; font-weight: 600; }
+  .no { color: var(--muted); }
+  code { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; font-size: .88em; }
+  pre { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: .88rem; }
+  footer { padding: 32px 0; color: var(--muted); font-size: .85rem; border-top: 1px solid var(--border); }
+  footer a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>📋 Clipboard Manager</h1>
+    <p class="tagline">Local-first clipboard history for developers — AI triage, code transforms, secret redaction. No cloud. No telemetry. Your data never leaves your machine.</p>
+    <div class="badges">
+      <span class="badge ok">macOS — full</span>
+      <span class="badge">Linux / Windows — beta</span>
+      <span class="badge">MIT license</span>
+      <span class="badge">PocketBase inside</span>
+    </div>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/AndrianBalanescu/clipboard-app/releases/latest">Download latest release</a>
+      <a class="btn" href="https://github.com/AndrianBalanescu/clipboard-app">Source on GitHub</a>
+    </div>
+  </header>
+
+  <section>
+    <h2>Why this one</h2>
+    <div class="grid">
+      <div class="card"><h3>⚡ Local-first & private</h3><p>Embedded PocketBase on <code>127.0.0.1:8099</code>. Deterministic on-device triage, regex-based secret redaction, optional local AI (Ollama). Zero telemetry, zero outbound calls unless you configure an AI endpoint.</p></div>
+      <div class="card"><h3>🛠️ Developer transforms</h3><p>Paste-ready conversions in-process: JSON → TypeScript interfaces / Dart models / SQL schemas, cURL → fetch / python-requests, JWT decode, epoch timestamps. All &lt;2ms, all offline.</p></div>
+      <div class="card"><h3>🧠 Smart triage</h3><p>Every snippet is classified (code / URL / credential / transient OTP / prose) the moment you copy — then clustered and deduplicated, so rapid edit-storms collapse into one entry.</p></div>
+      <div class="card"><h3>🗂️ History that cleans itself</h3><p>Transient OTPs auto-purge, retention windows, iterative-edit clustering, and a full cleanup wizard with non-destructive review before anything is deleted.</p></div>
+      <div class="card"><h3>⌨️ Keyboard-first</h3><p>Global hotkeys: toggle the window, quick-paste the top 9 items with ⌘1–9. Esc closes, ⌘, opens preferences, ⌘K opens the natural-language command bar.</p></div>
+      <div class="card"><h3>🔍 Search that finds things</h3><p>Plain text, content-type filters, tag & group systems, optional semantic vector search with local embeddings.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Platform support (honest matrix)</h2>
+    <table>
+      <tr><th>Capability</th><th>macOS</th><th>Linux</th><th>Windows</th></tr>
+      <tr><td>Text + image capture</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+      <tr><td>Triage, transforms, redaction, clustering</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+      <tr><td>Global hotkeys & quick paste</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+      <tr><td>Source-app detection (which app you copied from)</td><td class="yes">✓</td><td class="no">—</td><td class="no">—</td></tr>
+      <tr><td>OCR on images</td><td class="yes">✓ (Vision)</td><td class="no">—</td><td class="no">—</td></tr>
+      <tr><td>Installer signing</td><td class="part">unsigned</td><td class="part">tarball</td><td class="part">unsigned</td></tr>
+    </table>
+    <p style="margin-top:12px; color:var(--muted); font-size:.9rem">Mobile companion (iOS/Android) is planned — see the <a style="color:var(--accent)" href="https://github.com/AndrianBalanescu/clipboard-app/blob/main/docs/MOBILE_COMPANION_ARCHITECTURE.md">architecture doc</a>.</p>
+  </section>
+
+  <section>
+    <h2>Install from source</h2>
+    <pre><code>git clone https://github.com/AndrianBalanescu/clipboard-app.git
+cd clipboardApp
+flutter pub get
+flutter run -d macos   # or: -d linux / windows machine</code></pre>
+    <p style="margin-top:10px; color:var(--muted); font-size:.92rem">The app starts its own PocketBase — no backend setup, no accounts. Requires Flutter ≥ 3.x and (on macOS) Xcode.</p>
+  </section>
+
+  <footer>
+    Built with Flutter + an embedded PocketBase. MIT licensed. Docs:
+    <a href="https://github.com/AndrianBalanescu/clipboard-app/tree/main/docs">features, API, architecture audit</a>.
+  </footer>
+</div>
+</body>
+</html>

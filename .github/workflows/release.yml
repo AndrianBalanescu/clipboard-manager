@@ -1,0 +1,117 @@
+name: Release
+
+# Build unsigned release installers for all three desktop platforms and
+# attach them to a GitHub Release. Trigger: push a tag v*.
+#
+# The artifacts are UNSIGNED (no Apple Developer ID / Windows EV cert yet).
+# macOS unsigned apps trigger one Gatekeeper right-click → Open; document
+# that in the release notes template below.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - run: flutter pub get
+      - run: flutter test
+      - run: flutter build macos --release
+      # Zip preserving symlinks & permissions so Gatekeeper doesn't re-sign
+      - name: Package macOS zip
+        run: |
+          cd build/macos/Build/Products/Release
+          ditto -c -k --sequesterRsrc clipboard_manager.app clipboard-manager-${{ github.ref_name }}-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: build/macos/Build/Products/Release/*.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+      - run: flutter pub get
+      - run: flutter build linux --release
+      # Bundle into a self-contained tarball (AppImage packaging can come later;
+      # tarball keeps it simple and honest for v1).
+      - name: Package Linux tarball
+        run: |
+          cd build/linux/x64/release/bundle
+          tar czf ../../../../clipboard-manager-${{ github.ref_name }}-linux-x64.tar.gz .
+          cd -
+          sha256sum clipboard-manager-${{ github.ref_name }}-linux-x64.tar.gz > clipboard-manager-${{ github.ref_name }}-linux-x64.tar.gz.sha256
+      - name: Add shell wrapper + README into bundle
+        run: |
+          cd build/linux/x64/release/bundle
+          printf '#!/bin/sh\ncd "$(dirname "$0")"\n./clipboard_manager "$@"\n' > run.sh
+          chmod +x run.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            clipboard-manager-*.tar.gz
+            clipboard-manager-*.sha256
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath clipboard-manager-${{ github.ref_name }}-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: clipboard-manager-*.zip
+
+  release:
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Downloads
+
+            | Platform | File | Notes |
+            |---|---|---|
+            | macOS (Apple Silicon + Intel) | `clipboard-manager-*-macos.zip` | Unsigned — right-click → Open on first launch |
+            | Linux x64 | `clipboard-manager-*-linux-x64.tar.gz` | Extract, `./run.sh` (needs GTK3) |
+            | Windows x64 | `clipboard-manager-*-windows-x64.zip` | Extract, run `clipboard_manager.exe` |
+
+            ## First launch
+            - All platforms: the app starts its own local PocketBase on port 8099 — no setup needed.
+            - macOS: unsigned build — if Gatekeeper blocks it: right-click the app → Open → Open, once.
+
+            ## What works where
+            - macOS: everything (capture, source-app detection, OCR, hotkeys).
+            - Linux/Windows: text+image capture, hotkeys, copy-back. Missing: source-app attribution, OCR.
+          files: dist/*
