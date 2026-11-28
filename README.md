@@ -54,6 +54,7 @@ Flutter Client (macOS; Linux/Windows pending)
 
 ## 📚 Documentation
 
+- **[Release & Deployment Runbook](docs/RELEASE.md)** — one command (`./release.sh`), URLs, platform matrix.
 - **[Features & Capabilities](docs/FEATURES.md)** — Transforms, triage, search, and cleanup tools.
 - **[Diagnostics & Observability](docs/DIAGNOSTICS.md)** — Network traffic, app logs, hook logs.
 - **[Mobile Companion Architecture](docs/MOBILE_COMPANION_ARCHITECTURE.md)** — iOS/Android plan.

@@ -34,8 +34,15 @@ See the README's Getting Started section for details. No backend setup is requir
 ## Before opening a PR
 
 ```bash
-flutter analyze   # should be clean (2 known info lints are being removed)
+flutter analyze   # should be clean
 flutter test      # all green
 ```
 
 Keep PRs focused; one logical change per PR.
+
+## Releases
+
+Releases are maintainer-driven and fully automated — see
+[docs/RELEASE.md](docs/RELEASE.md). In short: `./release.sh` runs the local
+gate, bumps the version, pushes the tag, and GitHub Actions builds the
+installers for macOS/Linux/Windows and publishes the homepage.
