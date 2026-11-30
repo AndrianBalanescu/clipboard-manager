@@ -46,6 +46,18 @@ class _PasteboardChannel {
       return null;
     }
   }
+
+  /// Returns newline-joined file:// URLs when the pasteboard holds copied
+  /// files (Finder/Explorer multi-copy), or null when none are present.
+  static Future<String?> getFilePaths() async {
+    try {
+      return await _channel.invokeMethod<String>('getFilePaths');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 }
 
 class ClipboardService {
@@ -174,6 +186,22 @@ class ClipboardService {
       }
 
       final reader = await clipboard.read();
+
+      // File copies (Finder multi-select) first: the pasteboard may ALSO
+      // carry a plain-text rendering, so check real file URLs before text.
+      final filePaths = await _PasteboardChannel.getFilePaths();
+      if (filePaths != null && filePaths.isNotEmpty) {
+        if (filePaths != _lastClipboardContent) {
+          _lastClipboardContent = filePaths;
+          _lastTextHash = md5.convert(utf8.encode(filePaths)).toString();
+          _lastImageHash = '';
+          _recentText.markSeen(filePaths);
+          final sourceApp = await _PasteboardChannel.getSourceApp();
+          await _saveClipboardItem(filePaths, sourceApp: sourceApp);
+        }
+        _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+        return;
+      }
 
       // Check for image first (screenshots)
       var handledImage = false;

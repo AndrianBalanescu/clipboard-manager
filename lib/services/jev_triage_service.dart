@@ -126,6 +126,15 @@ class JevTriageService {
           reason: 'Copied from code editor',
         );
       }
+      if (appLower.contains('finder') ||
+          appLower.contains('explorer')) {
+        return const TriageVerdict(
+          category: 'FILES',
+          confidence: 0.80,
+          suggestedTags: ['files'],
+          reason: 'Copied from file manager',
+        );
+      }
       if (appLower.contains('chrome') ||
           appLower.contains('safari') ||
           appLower.contains('firefox') ||

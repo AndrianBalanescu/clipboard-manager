@@ -1,9 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:clipboard_manager/services/diagnostics_service.dart';
 import 'package:clipboard_manager/widgets/ocr_section.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  // The diagnostics service coalesces notifications on a 250ms timer; cancel
+  // any pending tick so flutter_test's "Timer is still pending" invariant
+  // stays clean across suites that run in the same process.
+  setUp(() => DiagnosticsService.instance.cancelPendingNotify());
+  tearDown(() => DiagnosticsService.instance.cancelPendingNotify());
 
   group('OcrSection', () {
     testWidgets('renders SizedBox.shrink for non-image files',

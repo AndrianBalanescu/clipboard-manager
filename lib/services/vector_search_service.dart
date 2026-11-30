@@ -201,7 +201,14 @@ class VectorSearchService {
     String? apiKey,
     String model = 'BAAI/bge-m3',
   }) async {
-    final sanitizedText = text.trim();
+    // Strip file:// scheme noise: scheme-heavy low-entropy prefixes would
+    // dominate similarity math and make path items cluster together
+    // regardless of the files they point to (compass fallacy, 2026-11-28).
+    final sanitizedText = text
+        .split('\n')
+        .map((l) => l.trim().replaceFirst(RegExp(r'^file://'), ''))
+        .join('\n')
+        .trim();
     if (sanitizedText.isEmpty) return null;
 
     final sanitizedBase = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');

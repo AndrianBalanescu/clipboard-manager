@@ -1,0 +1,26 @@
+name: Decay probe
+
+# Non-blocking monthly check that our CI pins (Flutter 3.38.4, ubuntu-22.04)
+# haven't quietly rotted: tries a build with unpinned/latest versions on a
+# schedule. Result should be investigated, not treated as a gate.
+on:
+  schedule:
+    - cron: '0 6 3 * *'   # 3rd of each month
+  workflow_dispatch:
+
+jobs:
+  probe-latest:
+    runs-on: ubuntu-latest   # deliberately NOT the pinned 22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable    # deliberately NOT the pinned 3.38.4
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libkeybinder-3.0-dev libayatana-appindicator3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter build linux --debug
+      - run: echo "::warning::Decay probe PASSED — unpinnedFlutter/ubuntu-latest work now. Consider un-pinning the CI."
+

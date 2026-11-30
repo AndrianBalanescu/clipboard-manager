@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import '../widgets/ai_history_settings.dart';
 import 'package:provider/provider.dart';
 
 import 'history_cleanup_wizard.dart';
@@ -855,6 +856,9 @@ class _AIPaneState extends State<_AIPane> {
           ),
         ]),
 
+        const SizedBox(height: 16),
+
+        const AiHistorySettings(),
         const SizedBox(height: 16),
 
         // ── Discovered AI Servers & Agents ──

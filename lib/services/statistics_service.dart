@@ -31,6 +31,7 @@ class StatisticsService {
       ContentType.code: 0,
       ContentType.json: 0,
       ContentType.email: 0,
+      ContentType.filePath: 0,
     };
     for (final item in items) {
       final text = item.displayContent;

@@ -23,7 +23,25 @@ pre-open-source history). All work goes to `clipboard-manager`.
 ./release.sh 1.1.0      # explicit version
 ```
 
-What it does for you:
+**Local gate ≠ CI truth.** The script's analyze+test run happens on
+macOS/Flutter 3.38.4 — it cannot catch the class of failures that bit us
+(keybinder on 24.04, podspec excluded by .gitignore, Flutter 3.47 deprecations).
+The script prints the `gh run watch` command; a release isn't "shipped" until
+the Release workflow shows `success`. If it goes red: fix on main, then
+`git tag -fa vX.Y.Z && git push -f origin vX.Y.Z` (delete + re-push the tag;
+the Release workflow re-runs and overwrites assets).
+
+## First-time repo setup (one-time manual steps)
+
+The workflows assume these one-time settings. On a **fresh repo** you will hit
+these again:
+
+1. **GitHub Pages**: `gh api -X POST repos/AndrianBalanescu/clipboard-manager/pages -f "build_type=workflow"`
+   (the `homepage.yml` workflow fails with a confusing permissions error until this is done — bit us once).
+2. **Actions permissions**: Settings → Actions → General → Workflow permissions =
+   "Read and write" (the Release job writes to `contents: write`).
+
+## What release.sh does for you
 1. Safety checks: clean git tree, on `main`
 2. Full local gate: `flutter analyze` + `flutter test`
 3. Bumps `pubspec.yaml` version, commits, creates the `vX.Y.Z` tag

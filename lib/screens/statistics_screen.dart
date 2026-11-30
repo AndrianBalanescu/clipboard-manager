@@ -242,6 +242,7 @@ class _ContentTypeBreakdown extends StatelessWidget {
       ContentType.code: Icons.code,
       ContentType.json: Icons.data_object,
       ContentType.email: Icons.email,
+      ContentType.filePath: Icons.folder_open,
     };
     final typeLabels = {
       ContentType.plain: 'Plain Text',
@@ -249,6 +250,7 @@ class _ContentTypeBreakdown extends StatelessWidget {
       ContentType.code: 'Code',
       ContentType.json: 'JSON',
       ContentType.email: 'Email',
+      ContentType.filePath: 'Files',
     };
 
     return Container(

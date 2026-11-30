@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -11,6 +13,7 @@ import '../utils/theme.dart';
 /// Email → "Compose Email"
 /// JSON → "Format / Validate"
 /// Code → "Copy Without Fences" (strip markdown backticks)
+/// FilePath → "Open File/Dir", "Reveal in Finder", "Open in VS Code", "Copy Paths"
 /// Phone → "Call" / "Send SMS"
 /// Plain → "Copy" (fallback)
 class ContentActionBar extends StatelessWidget {
@@ -37,6 +40,8 @@ class ContentActionBar extends StatelessWidget {
         actions.addAll(_jsonActions(context));
       case ContentType.code:
         actions.addAll(_codeActions(context));
+      case ContentType.filePath:
+        actions.addAll(_filePathActions(context));
       case ContentType.plain:
         if (_isPhone(content.trim())) {
           actions.addAll(_phoneActions(context));
@@ -153,13 +158,15 @@ class ContentActionBar extends StatelessWidget {
     required String label,
     required BuildContext context,
     required VoidCallback onTap,
+    bool dimmed = false,
   }) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: ActionChip(
         avatar: Icon(icon, size: 18),
         label: Text(label),
-        onPressed: onTap,
+        backgroundColor: dimmed ? Colors.grey.withValues(alpha: 0.3) : null,
+        onPressed: dimmed ? null : onTap,
         visualDensity: VisualDensity.compact,
       ),
     );
@@ -179,6 +186,102 @@ class ContentActionBar extends StatelessWidget {
           );
         },
       );
+
+  // ── File path actions ─────────────────────────────────────────
+
+  /// Extracts clean filesystem paths from the content, stripping any
+  /// `file://` scheme prefix (Finder/Terminal multi-file copies may mix forms).
+  List<String> _extractPaths(String text) => text
+      .split(RegExp(r'\r?\n'))
+      .map((l) => l.trim().replaceFirst(RegExp(r'^file://'), ''))
+      .where((l) => l.isNotEmpty)
+      .toList();
+
+  List<Widget> _filePathActions(BuildContext context) {
+    final paths = _extractPaths(content);
+    // Dead paths must not break detection (Terminal-copied text paths stay
+    // usable) — gate at ACTION time: dead paths get dimmed, disabled chips.
+    final live = <bool>[
+      for (final p in paths) p.startsWith('/') && File(p).existsSync(),
+    ];
+    final anyLive = live.any((v) => v);
+    return [
+      _actionChip(
+        icon: Icons.open_in_new,
+        label: paths.length > 1 ? 'Open ${paths.length} Items' : 'Open',
+        dimmed: paths.isNotEmpty && !anyLive,
+        context: context,
+        onTap: () async {
+          // Re-check at tap time: existence snapshot at chip-build time goes
+          // stale (file may be deleted/created after render).
+          for (var i = 0; i < paths.length; i++) {
+            final p = paths[i];
+            if (p.startsWith('/') && File(p).existsSync()) {
+              await _launchUrl(context, Uri.file(p));
+            }
+          }
+        },
+      ),
+      _actionChip(
+        icon: Icons.find_in_page,
+        label: 'Reveal in Finder',
+        context: context,
+        onTap: () {
+          // Revealing the parent directory of the first path works on both
+          // single files and directories (Finder selects the item).
+          final first = paths.first;
+          final parent =
+              first.contains('/') ? first.substring(0, first.lastIndexOf('/')) : '/';
+          if (Directory(parent).existsSync()) {
+            _launchUrl(context, Uri.file(parent));
+          } else {
+            _showError(context, 'Folder no longer exists: $parent');
+          }
+        },
+      ),
+      _actionChip(
+        icon: Icons.code,
+        label: 'Open in Editor',
+        context: context,
+        // Skip directories: vscode://file/ on a folder opens the workspace
+        // tree, which the user didn't ask for when clicking "Editor".
+        dimmed: !anyFileLive(live, paths),
+        onTap: () async {
+          for (var i = 0; i < paths.length; i++) {
+            final p = paths[i];
+            final isFile =
+                p.startsWith('/') && File(p).existsSync();
+            if (isFile) await _launchUrl(context, editorUri(p));
+          }
+        },
+      ),
+      _actionChip(
+        icon: Icons.copy,
+        label: 'Copy Paths',
+        context: context,
+        onTap: () {
+          Clipboard.setData(ClipboardData(text: paths.join('\n')));
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Paths copied'),
+              duration: Duration(seconds: 1),
+            ),
+          );
+        },
+      ),
+    ];
+  }
+
+  /// True when at least one path exists as a regular FILE (not directory).
+  bool anyFileLive(List<bool> live, List<String> paths) {
+    for (var i = 0; i < paths.length; i++) {
+      final e = FileSystemEntity.typeSync(paths[i]);
+      if (e == FileSystemEntityType.file) return true;
+    }
+    return false;
+  }
+
+  Uri editorUri(String p) => Uri(scheme: 'vscode', host: 'file', path: p);
 
   // ── Launch helpers ────────────────────────────────────────────
 

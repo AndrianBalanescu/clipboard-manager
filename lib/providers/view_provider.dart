@@ -331,14 +331,14 @@ class ViewProvider with ChangeNotifier {
 
   int getResponsiveColumns(BuildContext context) {
     final width = MediaQuery.of(context).size.width;
-    if (!_isFullScreen && _dockOrientation == DockOrientation.bottom && width >= 600) {
-      return _gridColumns.clamp(2, 6);
-    }
-
+    // The user's Grid Columns setting is an explicit choice — it must be
+    // honored in EVERY mode, including full screen (previously full screen
+    // passed cap: null, so the setting was silently ignored and the panel
+    // always rendered the width-derived column count).
     return dockGridColumns(
       orientation: _dockOrientation,
       width: width,
-      cap: _isFullScreen ? null : _gridColumns,
+      cap: _gridColumns > 0 ? _gridColumns : null,
       isFullScreen: _isFullScreen,
     );
   }

@@ -613,6 +613,33 @@ class PocketBaseService {
     }
   }
 
+  /// Starts a bounded server-side job for clips without LLM analysis.
+  /// Existing analysis is not overwritten; progress survives closing Settings.
+  Future<Map<String, dynamic>> startAiBackfill() =>
+      _aiBackfillRequest('/api/ai/backfill', method: 'POST');
+
+  Future<Map<String, dynamic>> getAiBackfillStatus() =>
+      _aiBackfillRequest('/api/ai/backfill', method: 'GET');
+
+  /// Cancels only the historical job; ordinary capture analysis stays queued.
+  Future<Map<String, dynamic>> cancelAiBackfill() =>
+      _aiBackfillRequest('/api/ai/backfill/cancel', method: 'POST');
+
+  Future<Map<String, dynamic>> _aiBackfillRequest(String route,
+      {required String method}) async {
+    if (!_initialized) await initialize();
+    return DiagnosticsService.instance.trackTask(
+      'PocketBase $method $route',
+      () => _withAuth(() async {
+        final response = await _pb.send(route, method: method);
+        if (response is! Map) {
+          throw const FormatException('Invalid AI backfill status response');
+        }
+        return Map<String, dynamic>.from(response);
+      }),
+    );
+  }
+
   // Built-in AI Prompt Overrides (stored locally via SharedPreferences)
   // These override the default prompts in pb_hooks/utils.js
   Future<void> saveBuiltInPromptOverride(

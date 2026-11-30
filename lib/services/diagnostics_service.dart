@@ -1,12 +1,20 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:ui' show Color, PlatformDispatcher;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'secret_redaction_service.dart';
+
+/// True under flutter_test: `flutter test` sets FLUTTER_TEST in the env. The
+/// coalesced notify uses Duration.zero in that case so no Timer survives a
+/// widget test (flutter_test fails suites with pending timers).
+final bool kIsTestMode =
+    const bool.fromEnvironment('flutter.test', defaultValue: false) ||
+        Platform.environment.containsKey('FLUTTER_TEST');
 
 /// Severity of an application log record.
 enum DiagLevel { debug, info, warn, error }
@@ -174,6 +182,35 @@ class DiagnosticsService extends ChangeNotifier {
 
   // ────────────────────────── Logging ──────────────────────────
 
+  /// Coalesced notification: diagnostics events arrive in bursts (server log
+  /// sync backfill, AI retry loops, streaming network entries). Calling
+  /// notifyListeners() per event made every open Logs/Net panel rebuild its
+  /// whole ListView per entry — visibly freezing the Settings window. Batches
+  /// all notifications into one per-frame tick instead.
+  Timer? _notifyTimer;
+  void _scheduleNotify() {
+    if (kIsTestMode) {
+      // Test binding treats any pending Timer as an invariant failure. Notify
+      // synchronously — still coalescing per synchronous burst only matters
+      // under the real event loop.
+      notifyListeners();
+      return;
+    }
+    _notifyTimer ??= Timer(const Duration(milliseconds: 250), () {
+      _notifyTimer = null;
+      notifyListeners();
+    });
+  }
+
+  /// Cancels any pending coalesced notification. Called after each test's
+  /// teardown-adjacent assertions (flutter_test fails on pending timers) so
+  /// suites that only touch the buffers stay timer-clean.
+  @visibleForTesting
+  void cancelPendingNotify() {
+    _notifyTimer?.cancel();
+    _notifyTimer = null;
+  }
+
   void log(
     DiagLevel level,
     String tag,
@@ -204,7 +241,7 @@ class DiagnosticsService extends ChangeNotifier {
           '${safeError == null ? '' : ' :: $safeError'}');
     }
 
-    if (notify) notifyListeners();
+    if (notify) _scheduleNotify();
   }
 
   void debug(String tag, String message) =>
@@ -254,7 +291,7 @@ class DiagnosticsService extends ChangeNotifier {
       }
     }
 
-    if (notify) notifyListeners();
+    if (notify) _scheduleNotify();
   }
 
   void clearLogs() {
@@ -295,7 +332,7 @@ class DiagnosticsService extends ChangeNotifier {
   }) async {
     final id = _nextId++;
     _inFlightIds.add(id);
-    notifyListeners();
+    _scheduleNotify();
 
     final stopwatch = Stopwatch()..start();
     try {
@@ -329,7 +366,7 @@ class DiagnosticsService extends ChangeNotifier {
       rethrow;
     } finally {
       _inFlightIds.remove(id);
-      notifyListeners();
+      _scheduleNotify();
     }
   }
 
@@ -342,7 +379,7 @@ class DiagnosticsService extends ChangeNotifier {
   }) async {
     final id = _nextId++;
     _inFlightIds.add(id);
-    notifyListeners();
+    _scheduleNotify();
 
     final stopwatch = Stopwatch()..start();
     try {
@@ -371,7 +408,7 @@ class DiagnosticsService extends ChangeNotifier {
       rethrow;
     } finally {
       _inFlightIds.remove(id);
-      notifyListeners();
+      _scheduleNotify();
     }
   }
 
@@ -437,7 +474,7 @@ class DiagnosticsService extends ChangeNotifier {
       );
     }
 
-    notifyListeners();
+    _scheduleNotify();
   }
 
   // ────────────────────────── Global hooks ──────────────────────────

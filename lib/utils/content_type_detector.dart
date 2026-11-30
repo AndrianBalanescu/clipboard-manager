@@ -24,6 +24,11 @@ class ContentTypeDetector {
       return ContentType.email;
     }
 
+    // Check for file paths (one or more newline/space-separated local paths)
+    if (_isFilePaths(content)) {
+      return ContentType.filePath;
+    }
+
     return ContentType.plain;
   }
 
@@ -210,6 +215,26 @@ class ContentTypeDetector {
     return codeLineCount >= (lines.length * 0.3).ceil();
   }
 
+  static bool _isFilePaths(String content) {
+    final pathPattern = RegExp(
+      r'^(?:file://|~|/|[A-Za-z]:\\\\)',
+      caseSensitive: false,
+    );
+    final lines = content
+        .split(RegExp(r'\r?\n'))
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (lines.isEmpty) return false;
+    // Every non-empty line must look like a filesystem path.
+    // Reject anything that looks like a sentence (contains spaces mid-path
+    // without quoting is still allowed — Finder uses quoted paths rarely; we
+    // keep the heuristic simple: must START with a path prefix).
+    return lines.every((l) =>
+        l.startsWith('file://') ||
+        (pathPattern.hasMatch(l) && !l.contains('://')));
+  }
+
   static bool _isJson(String content) {
     try {
       final trimmed = content.trim();
@@ -245,4 +270,5 @@ enum ContentType {
   code,
   json,
   email,
+  filePath,
 }

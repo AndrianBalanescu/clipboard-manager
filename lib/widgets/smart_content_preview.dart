@@ -69,6 +69,13 @@ class SmartContentPreview extends StatelessWidget {
           isDark: isDark,
         );
 
+      case ContentType.filePath:
+        return _PlainTextPreview(
+          text: content,
+          isDark: isDark,
+          maxLines: maxLines,
+        );
+
       case ContentType.plain:
         return _PlainTextPreview(
           text: content,

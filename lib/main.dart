@@ -269,7 +269,14 @@ void main(List<String> args) async {
         await shortcutService.initialize();
       } catch (_) {}
       shortcutService.onViewSyncChanged = (Map<dynamic, dynamic> payload) {
-        viewProvider.applyRemoteSync(payload);
+        // Cross-engine view sync arrives on the platform channel; applying it
+        // synchronously can notifyListeners() while a Settings pane is in the
+        // middle of building (user interacts as the broadcast lands), which
+        // threw "Null check operator used on a null value" inside the pane's
+        // SegmentedButton/switch rows. Defer past the current build/frame.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          viewProvider.applyRemoteSync(payload);
+        });
       };
       // Fire-and-forget load; UI watches isLoading.
       unawaited(settingsProvider.loadSettings());

@@ -421,6 +421,8 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
         return 'JSON';
       case ContentType.email:
         return 'Email';
+      case ContentType.filePath:
+        return 'Files';
     }
   }
 

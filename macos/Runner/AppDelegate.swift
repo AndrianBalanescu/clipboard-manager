@@ -250,6 +250,19 @@ class AppDelegate: FlutterAppDelegate {
       case "getSourceApp":
         let app = NSWorkspace.shared.frontmostApplication
         result(app?.localizedName ?? "Unknown")
+      case "getFilePaths":
+        // Extract file URLs when Finder (or any app) copies actual files.
+        // Returns newline-joined file:// paths, or nil when no files present.
+        let pb = NSPasteboard.general
+        let urls = pb.readObjects(forClasses: [NSURL.self],
+                                  options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        if let urls, !urls.isEmpty {
+          // Preserve the user's pasteboard order — do NOT sort: Finder
+          // multi-select order is meaningful (copy consent asymmetry fix).
+          result(urls.map { $0.absoluteString }.joined(separator: "\n"))
+        } else {
+          result(nil)
+        }
       default:
         result(FlutterMethodNotImplemented)
       }
