@@ -94,6 +94,7 @@ void main() {
     await tester.pumpWidget(
       MultiProvider(
         providers: [
+          Provider<PocketBaseService>.value(value: pb),
           ChangeNotifierProvider<SettingsProvider>(
             create: (_) => SettingsProvider(pb),
           ),

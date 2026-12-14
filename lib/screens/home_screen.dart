@@ -328,14 +328,20 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
                                                                 size: 16),
                                                           const SizedBox(
                                                               width: 6),
-                                                          Text(
-                                                            provider.isLoadingMore
-                                                                ? 'Loading more clips…'
-                                                                : 'More history available',
-                                                            style: Theme.of(
-                                                                    context)
-                                                                .textTheme
-                                                                .labelSmall,
+                                                          Flexible(
+                                                            child: Text(
+                                                              provider.isLoadingMore
+                                                                  ? 'Loading more clips…'
+                                                                  : 'More history available',
+                                                              maxLines: 1,
+                                                              overflow:
+                                                                  TextOverflow
+                                                                      .ellipsis,
+                                                              style: Theme.of(
+                                                                      context)
+                                                                  .textTheme
+                                                                  .labelSmall,
+                                                            ),
                                                           ),
                                                           if ((provider
                                                                       .searchQuery
@@ -417,7 +423,9 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
   }) {
     if (compact) {
       // Compact / Side Dock Header Layout
-      return Container(
+      return Stack(
+        children: [
+          Container(
         height: 38,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
         decoration: BoxDecoration(
@@ -458,7 +466,7 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             const SizedBox(width: 4),
 
             // Red banner the moment capture stops recording
-            _CaptureHealthPill(service: provider.clipboardService),
+            // (rendered as an overlay below — a Row child overflowed the dock)
 
             // Library menu
             _buildLibraryMenu(context, isDark),
@@ -468,6 +476,13 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             _buildSettingsButton(context, isDark),
           ],
         ),
+          ),
+          Positioned(
+            right: 6,
+            top: 4,
+            child: _CaptureHealthDot(service: provider.clipboardService),
+          ),
+        ],
       );
     }
 
@@ -1623,6 +1638,40 @@ class _CaptureHealthPill extends StatelessWidget {
                     ),
                   ],
                 ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Zero-layout-cost capture-health indicator for the narrow side dock. A Row
+/// child (even icon-only) overflowed the 420 px wide header, so this is drawn
+/// as an overlay instead.
+class _CaptureHealthDot extends StatelessWidget {
+  const _CaptureHealthDot({required this.service});
+
+  final ClipboardService service;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: service.captureHealth,
+      builder: (context, failures, _) {
+        if (failures == 0) return const SizedBox.shrink();
+        return Tooltip(
+          message: 'Clipboard capture is failing ($failures consecutive). '
+              'Tap to open Diagnostics → Logs.',
+          child: GestureDetector(
+            onTap: () => DiagnosticsBar.open(context, tab: 2),
+            child: Container(
+              width: 9,
+              height: 9,
+              decoration: const BoxDecoration(
+                color: AppTheme.coralColor,
+                shape: BoxShape.circle,
               ),
             ),
           ),
