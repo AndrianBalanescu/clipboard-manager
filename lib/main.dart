@@ -674,7 +674,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
   /// shown but does not become the key window (the app is an accessory), which
   /// fires onWindowBlur and used to hide it again within a frame — the launch
   /// then looked like "the app never started".
-  DateTime _ignoreBlurUntil = DateTime.now().add(const Duration(seconds: 6));
+  final DateTime _ignoreBlurUntil = DateTime.now().add(const Duration(seconds: 6));
 
   @override
   void initState() {
