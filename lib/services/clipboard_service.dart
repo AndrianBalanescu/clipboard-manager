@@ -21,15 +21,22 @@ class _PasteboardChannel {
   static const MethodChannel _channel =
       MethodChannel('clipboard_app/pasteboard');
 
+  /// Hard cap on the platform-channel round trip. A native handler that never
+  /// replies must not be able to wedge the capture loop.
+  static const Duration _channelTimeout = Duration(seconds: 2);
+
   /// Returns the system pasteboard change count, or null when the native
   /// implementation is unavailable (non-macOS platforms).
   static Future<int?> getChangeCount() async {
     try {
-      final count = await _channel.invokeMethod<int>('getChangeCount');
-      return count;
+      return await _channel
+          .invokeMethod<int>('getChangeCount')
+          .timeout(_channelTimeout);
     } on MissingPluginException {
       return null;
     } on PlatformException {
+      return null;
+    } on TimeoutException {
       return null;
     }
   }
@@ -38,11 +45,14 @@ class _PasteboardChannel {
   /// implementation is unavailable (non-macOS platforms).
   static Future<String?> getSourceApp() async {
     try {
-      final name = await _channel.invokeMethod<String>('getSourceApp');
-      return name;
+      return await _channel
+          .invokeMethod<String>('getSourceApp')
+          .timeout(_channelTimeout);
     } on MissingPluginException {
       return null;
     } on PlatformException {
+      return null;
+    } on TimeoutException {
       return null;
     }
   }
@@ -51,10 +61,14 @@ class _PasteboardChannel {
   /// files (Finder/Explorer multi-copy), or null when none are present.
   static Future<String?> getFilePaths() async {
     try {
-      return await _channel.invokeMethod<String>('getFilePaths');
+      return await _channel
+          .invokeMethod<String>('getFilePaths')
+          .timeout(_channelTimeout);
     } on MissingPluginException {
       return null;
     } on PlatformException {
+      return null;
+    } on TimeoutException {
       return null;
     }
   }
@@ -68,9 +82,56 @@ class ClipboardService {
   String _lastTextHash = '';
   bool _isMonitoring = false;
   bool _isProcessingClipboard = false;
+  bool _lastImageProcessedSuccessfully = true;
   int? _lastChangeCount;
   final Map<String, DateTime> _recentlyDeleted =
       {}; // normalized content -> timestamp
+
+  // ── Capture health / watchdog ─────────────────────────────────────────
+  // The polling loop used to hang forever if any awaited call (pasteboard
+  // read, PocketBase save) never returned: `_isProcessingClipboard` stayed
+  // true for the rest of the process while the UI looked perfectly alive.
+  // That is the "app keeps running but stops recording clips" failure.
+  Timer? _watchdogTimer;
+  DateTime? _passStartedAt;
+
+  /// Last moment the in-flight pass made observable progress. The watchdog
+  /// measures silence since this beat, not total pass age: a legitimately slow
+  /// pass (reader 5s + files 2s + sourceApp 2s + dedupe 10s + save 15s) can
+  /// exceed any fixed total, and a false "stuck" alarm would orphan a healthy
+  /// pass. Only an await that never returns produces a long silence.
+  DateTime? _passLastActivityAt;
+  int _passGeneration = 0;
+  int _consecutiveFailures = 0;
+  DateTime? _lastFailureNotifiedAt;
+  DateTime? _lastSuccessfulSaveAt;
+  bool _captureHealthy = true;
+
+  /// A pass that has produced no progress for this long is considered wedged
+  /// and is forcibly released by the watchdog. Every await boundary in the
+  /// pass refreshes the beat, so this only fires on a genuinely dead call.
+  ///
+  /// Must stay strictly greater than the outer save timeout (30 s): the save
+  /// is one await, so a slow-but-working save produces exactly one 30 s gap of
+  /// silence. Equal values would release a healthy pass mid-flight.
+  static const Duration _passTimeout = Duration(seconds: 45);
+  static const Duration _watchdogTick = Duration(seconds: 5);
+
+  /// Fired when capture starts failing or a pass wedges. [main] wires this to
+  /// a native macOS notification so a silent stop can never happen again.
+  void Function(String message, Object? error)? onCaptureFailure;
+
+  /// Fired once when capture works again after a failure streak.
+  void Function(String message)? onCaptureRecovered;
+
+  bool get isCaptureHealthy => _captureHealthy;
+  int get consecutiveFailures => _consecutiveFailures;
+  DateTime? get lastSuccessfulSaveAt => _lastSuccessfulSaveAt;
+
+  /// 0 while capture is healthy, otherwise the consecutive failure count.
+  /// The dock header listens to this so a silent stop is impossible to miss
+  /// even if the user denied notification permission.
+  final ValueNotifier<int> captureHealth = ValueNotifier<int>(0);
 
   /// Bounded ring of recently-seen normalized text content. Prevents the
   /// A → B → A re-save duplicate that a single "most recent DB item" check
@@ -153,22 +214,108 @@ class ClipboardService {
 
     _isMonitoring = true;
     _timer = Timer.periodic(interval, (_) => _checkClipboard());
+    // Failguard: independently of the capture timer, verify that a pass is not
+    // stuck. A periodic timer alone cannot recover from an await that never
+    // completes — this one can, and it reports loudly when it does.
+    _watchdogTimer = Timer.periodic(_watchdogTick, (_) => _checkForWedgedPass());
+    DiagnosticsService.instance.info(
+      'clipboard',
+      'Clipboard capture watcher started '
+      '(poll ${interval.inMilliseconds}ms, watchdog ${_watchdogTick.inSeconds}s)',
+    );
   }
 
   void stopMonitoring() {
+    if (_isMonitoring) {
+      DiagnosticsService.instance.info(
+        'clipboard',
+        'Clipboard capture watcher stopped',
+      );
+    }
     _timer?.cancel();
     _timer = null;
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
     _isMonitoring = false;
+  }
+
+  /// Releases the in-flight pass when it has stopped making progress for far
+  /// longer than any legitimate clipboard read + save could take, then reports
+  /// the wedge.
+  void _checkForWedgedPass() {
+    if (!_isProcessingClipboard) return;
+    final lastBeat = _passLastActivityAt ?? _passStartedAt;
+    if (lastBeat == null) return;
+    final silentFor = DateTime.now().difference(lastBeat);
+    if (silentFor < _passTimeout) return;
+
+    // Orphan the hung pass: bumping the generation makes its eventual
+    // completion ignore all state commits, so it cannot clobber a newer pass.
+    _passGeneration++;
+    _isProcessingClipboard = false;
+    _passStartedAt = null;
+    _passLastActivityAt = null;
+    _registerFailure(
+      'Clipboard capture was stuck for ${silentFor.inSeconds}s '
+      '(a pasteboard read or PocketBase request never returned). '
+      'Watchdog released it; capture is retrying.',
+      null,
+    );
+  }
+
+  /// Records progress for the in-flight pass (see [_passLastActivityAt]).
+  void _beat() {
+    _passLastActivityAt = DateTime.now();
+  }
+
+  /// Records a capture failure. Logs on the first failure and then every 30th
+  /// consecutive one (so a dead backend cannot flood the 800-entry log ring),
+  /// and notifies at most once every two minutes.
+  void _registerFailure(String message, Object? error) {
+    _consecutiveFailures++;
+    _captureHealthy = false;
+    captureHealth.value = _consecutiveFailures;
+    if (_consecutiveFailures == 1 || _consecutiveFailures % 30 == 0) {
+      DiagnosticsService.instance.error(
+        'clipboard',
+        '$_consecutiveFailures consecutive capture failures. Last: $message',
+        error: error,
+      );
+    }
+    final now = DateTime.now();
+    final last = _lastFailureNotifiedAt;
+    if (last == null || now.difference(last) >= const Duration(minutes: 2)) {
+      _lastFailureNotifiedAt = now;
+      onCaptureFailure?.call(message, error);
+    }
+  }
+
+  /// Marks the capture path healthy again after a failure streak.
+  void _registerSuccess() {
+    _lastSuccessfulSaveAt = DateTime.now();
+    _captureHealthy = true;
+    captureHealth.value = 0;
+    if (_consecutiveFailures == 0) return;
+    _consecutiveFailures = 0;
+    DiagnosticsService.instance.info(
+      'clipboard',
+      'Clipboard capture recovered',
+    );
+    onCaptureRecovered?.call('Clipboard capture is recording again.');
   }
 
   Future<void> _checkClipboard() async {
     if (_isProcessingClipboard) return;
     _isProcessingClipboard = true;
+    _passStartedAt = DateTime.now();
+    _passLastActivityAt = _passStartedAt;
+    final passGeneration = ++_passGeneration;
     int? observedChangeCount;
     try {
       // Cheap change-detection: skip the full read (and the per-second
       // image decode + MD5) unless the pasteboard actually changed.
       final changeCount = await _PasteboardChannel.getChangeCount();
+      _beat();
       if (changeCount != null) {
         if (_lastChangeCount != null && changeCount == _lastChangeCount) {
           return;
@@ -185,42 +332,73 @@ class ClipboardService {
         return;
       }
 
-      final reader = await clipboard.read();
+      final reader = await clipboard.read().timeout(const Duration(seconds: 5));
+      _beat();
 
       // File copies (Finder multi-select) first: the pasteboard may ALSO
       // carry a plain-text rendering, so check real file URLs before text.
       final filePaths = await _PasteboardChannel.getFilePaths();
+      _beat();
       if (filePaths != null && filePaths.isNotEmpty) {
-        if (filePaths != _lastClipboardContent) {
-          _lastClipboardContent = filePaths;
-          _lastTextHash = md5.convert(utf8.encode(filePaths)).toString();
-          _lastImageHash = '';
-          _recentText.markSeen(filePaths);
+        // Mirror the text branch: a re-copy of the same files (Finder copy of
+        // the same selection again) must still reach the server so the hook can
+        // append a copied_at event. Only a genuinely unchanged changeCount
+        // short-circuits.
+        final filesChanged = observedChangeCount != null
+            ? (observedChangeCount != _lastChangeCount ||
+                filePaths != _lastClipboardContent)
+            : filePaths != _lastClipboardContent;
+        if (filesChanged) {
           final sourceApp = await _PasteboardChannel.getSourceApp();
-          await _saveClipboardItem(filePaths, sourceApp: sourceApp);
+          _beat();
+          final saved =
+              await _saveClipboardItem(filePaths, sourceApp: sourceApp);
+          _beat();
+          // A watchdog release bumps the generation while this pass is still
+          // unwinding. A released pass may finish its save, but it must never
+          // overwrite the state a newer pass owns.
+          if (saved && passGeneration == _passGeneration) {
+            _lastClipboardContent = filePaths;
+            _lastTextHash = md5.convert(utf8.encode(filePaths)).toString();
+            _lastImageHash = '';
+            _recentText.markSeen(filePaths);
+          }
         }
-        _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+        if (passGeneration == _passGeneration &&
+            _lastClipboardContent == filePaths) {
+          _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+        }
         return;
       }
 
       // Check for image first (screenshots)
       var handledImage = false;
+      var clipboardSaveSucceeded = true;
+      _lastImageProcessedSuccessfully = true;
       if (reader.canProvide(Formats.png)) {
         handledImage =
             await _readImageFromClipboard(reader, Formats.png, 'png');
+        _beat();
       } else if (reader.canProvide(Formats.jpeg)) {
         handledImage =
             await _readImageFromClipboard(reader, Formats.jpeg, 'jpg');
+        _beat();
       }
 
       if (handledImage) {
-        _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+        clipboardSaveSucceeded = _lastImageProcessedSuccessfully;
+        if (clipboardSaveSucceeded && passGeneration == _passGeneration) {
+          _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+        }
         return;
       }
 
       // Fall back to text
       if (reader.canProvide(Formats.plainText)) {
-        final text = await reader.readValue(Formats.plainText);
+        final text = await reader
+            .readValue(Formats.plainText)
+            .timeout(const Duration(seconds: 5));
+        _beat();
         if (text != null && text.isNotEmpty) {
           // macOS: the native changeCount is the cheap "something changed"
           // signal. Linux/Windows have no counter — compare an MD5 of the
@@ -234,32 +412,52 @@ class ClipboardService {
           if (textChanged) {
             // Skip recently-deleted content (don't re-add right after delete)
             if (_isRecentlyDeleted(text)) {
-              _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+              if (passGeneration == _passGeneration) {
+                _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+              }
               return;
             }
-            _lastClipboardContent = text;
-            _lastTextHash = md5.convert(utf8.encode(text)).toString();
-            _lastImageHash = ''; // Clear image hash when text is copied
-            _recentText.markSeen(text);
             final sourceApp = await _PasteboardChannel.getSourceApp();
-            await _saveClipboardItem(text, sourceApp: sourceApp);
+            _beat();
+            final saved = await _saveClipboardItem(text, sourceApp: sourceApp);
+            _beat();
+            clipboardSaveSucceeded = saved;
+            if (saved && passGeneration == _passGeneration) {
+              _lastClipboardContent = text;
+              _lastTextHash = md5.convert(utf8.encode(text)).toString();
+              _lastImageHash = ''; // Clear image hash when text is copied
+              _recentText.markSeen(text);
+            }
           }
         }
       }
       // Only commit the count after a fully successful read pass so a failed
-      // read (transient API error) is retried on the next tick.
-      _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+      // read or save (transient API error) is retried on the next tick.
+      if (clipboardSaveSucceeded && passGeneration == _passGeneration) {
+        _lastChangeCount = observedChangeCount ?? _lastChangeCount;
+      }
     } catch (e) {
+      _registerFailure(
+        'Clipboard read failed; falling back to basic text reader',
+        e,
+      );
       // Fall back to Flutter's basic clipboard for text
       await _checkBasicClipboard();
     } finally {
-      _isProcessingClipboard = false;
+      // A watchdog reset bumps the generation while this pass is still
+      // unwinding; in that case it must not clear the flag a newer pass owns.
+      if (passGeneration == _passGeneration) {
+        _isProcessingClipboard = false;
+        _passStartedAt = null;
+      }
     }
   }
 
   Future<void> _checkBasicClipboard() async {
     try {
-      final clipboardData = await Clipboard.getData(Clipboard.kTextPlain);
+      final clipboardData = await Clipboard.getData(Clipboard.kTextPlain)
+          .timeout(const Duration(seconds: 5));
+      _beat();
       final content = clipboardData?.text ?? '';
 
       if (content.isNotEmpty && content != _lastClipboardContent) {
@@ -267,14 +465,15 @@ class ClipboardService {
         if (_isRecentlyDeleted(content)) {
           return;
         }
-        _lastClipboardContent = content;
-        _lastImageHash = '';
-        _recentText.markSeen(content);
         final sourceApp = await _PasteboardChannel.getSourceApp();
-        await _saveClipboardItem(content, sourceApp: sourceApp);
+        if (await _saveClipboardItem(content, sourceApp: sourceApp)) {
+          _lastClipboardContent = content;
+          _lastImageHash = '';
+          _recentText.markSeen(content);
+        }
       }
     } catch (e) {
-      print('Error checking basic clipboard: $e');
+      _registerFailure('Basic clipboard text read failed', e);
     }
   }
 
@@ -282,6 +481,13 @@ class ClipboardService {
       DataReader reader, FileFormat format, String extension) async {
     print('📸 Found $extension image on clipboard, attempting to read...');
     final completer = Completer<Uint8List?>();
+
+    // The stream callback and its onError can both fire; completing a
+    // Completer twice throws StateError inside the pasteboard callback, which
+    // is invisible to the capture loop.
+    void finish(Uint8List? value) {
+      if (!completer.isCompleted) completer.complete(value);
+    }
 
     reader.getFile(format, (file) async {
       try {
@@ -292,26 +498,26 @@ class ClipboardService {
         }
         if (chunks.isNotEmpty) {
           print('📸 Successfully read ${chunks.length} image bytes');
-          completer.complete(Uint8List.fromList(chunks));
+          finish(Uint8List.fromList(chunks));
         } else {
           print('⚠️ Image stream returned 0 bytes');
-          completer.complete(null);
+          finish(null);
         }
       } catch (e) {
         print('❌ Error reading image file stream: $e');
-        completer.complete(null);
+        finish(null);
       }
     }, onError: (error) {
       print('❌ Error getting file from clipboard reader: $error');
-      completer.complete(null);
+      finish(null);
     });
 
     // Hard timeout: if the pasteboard file provider never fires either
     // callback, waiting forever would leave _isProcessingClipboard stuck
     // at true and silently kill all future clipboard capture (seen live
     // 2026-11-11: no items ingested for 16 days after a wedged read).
-    final imageData = await completer.future
-        .timeout(const Duration(seconds: 5), onTimeout: () {
+    final imageData = await completer.future.timeout(const Duration(seconds: 5),
+        onTimeout: () {
       print('⚠️ Image read timed out after 5s; skipping');
       return null;
     });
@@ -320,6 +526,13 @@ class ClipboardService {
       return true;
     } else {
       print('⚠️ Image data was null or empty, skipping image save');
+      // Do NOT let the caller commit the change count: that would mark this
+      // image as handled and the copy would never be retried or recorded.
+      _lastImageProcessedSuccessfully = false;
+      _registerFailure(
+        'Could not read the copied image from the pasteboard',
+        TimeoutException('Image pasteboard read returned no data'),
+      );
       return false;
     }
   }
@@ -331,6 +544,7 @@ class ClipboardService {
         '📸 Image hash: $hash (lastImageHash=$_lastImageHash, inRing=${_recentImages.contains(hash)})');
 
     if (hash == _lastImageHash) {
+      _lastImageProcessedSuccessfully = true;
       return; // Same image, skip
     }
 
@@ -339,6 +553,7 @@ class ClipboardService {
     // img1 → img2 → img1 would re-save img1. The bounded ring catches that.
     if (_recentImages.contains(hash)) {
       _lastImageHash = hash;
+      _lastImageProcessedSuccessfully = true;
       return;
     }
 
@@ -350,12 +565,14 @@ class ClipboardService {
 
     // Save image to PocketBase
     final saved = await _saveImageClipboardItem(imageData, extension);
+    _lastImageProcessedSuccessfully = saved;
     if (!saved) {
       // Do not remember a hash for an image that never reached the server:
       // marking it seen here would make the copy permanently unpasteable from
       // history, since every later poll would treat it as a duplicate.
       _lastImageHash = '';
       _recentImages.forget(hash);
+      _lastClipboardContent = '';
     }
   }
 
@@ -412,42 +629,23 @@ class ClipboardService {
     }
   }
 
-  Future<void> _saveClipboardItem(String content, {String? sourceApp}) async {
+  Future<bool> _saveClipboardItem(String content, {String? sourceApp}) async {
     try {
       // Skip if content is empty
       if (content.isEmpty) {
-        return;
+        return true;
       }
 
       if (_isRecentlyDeleted(content)) {
-        return; // Don't recreate immediately after delete
+        return true; // Don't recreate immediately after delete
       }
 
-      // Check if the most recent item has the same content
-      // Skip duplicate check if it fails - just save anyway
-      // This prevents 400 errors from blocking clipboard monitoring
-      bool shouldSkip = false;
-      try {
-        final recentItems = await _pocketBaseService.getClipboardItems(
-          perPage: 1,
-          sort: '-created_at',
-        );
-
-        // Only save if it's different from the most recent item
-        if (recentItems.isNotEmpty &&
-            recentItems.first.displayContent == content) {
-          shouldSkip = true; // Skip duplicate
-        }
-      } catch (e) {
-        // If checking fails, proceed to save anyway
-        // This handles cases where API rules might fail or collections aren't ready
-        print(
-            'Warning: Could not check for duplicates, proceeding to save: $e');
-      }
-
-      if (shouldSkip) {
-        return; // Skip duplicate
-      }
+      // Dedupe and copy-event accounting are owned by the server hook: a POST
+      // whose text already exists calls appendCopiedAt() on that record and
+      // returns it. The previous client-side "same as the most recent item"
+      // check silently dropped re-copies, so copied_at never grew and the
+      // statistics under-counted real copy events.
+      _beat();
 
       // If content is a URL and prefetching is enabled, initiate background metadata prefetching immediately
       final isUrl = ContentTypeDetector.detect(content) == ContentType.url;
@@ -456,11 +654,17 @@ class ClipboardService {
       }
 
       // Save the new clipboard item
-      final createdItem = await _pocketBaseService.createClipboardItem(
-        content,
-        groupId: _activeGroupId,
-        sourceApp: sourceApp,
-      );
+      final createdItem = await _pocketBaseService
+          .createClipboardItem(
+            content,
+            groupId: _activeGroupId,
+            sourceApp: sourceApp,
+          )
+          // Must exceed the callee's own budget (12s POST + 8s fetch = 20s).
+          // A shorter outer timeout can fire after the record was already
+          // created, and the retry then appends a second copied_at for one copy.
+          .timeout(const Duration(seconds: 30));
+      _beat();
 
       // Jev Triage: Auto-categorize and tag (async, non-blocking)
       _triageAndTag(createdItem.id, content, sourceApp: sourceApp);
@@ -473,9 +677,15 @@ class ClipboardService {
           pbService: _pocketBaseService,
         );
       }
+      _registerSuccess();
+      return true;
     } catch (e) {
-      print('Error saving clipboard item: $e');
+      _registerFailure(
+        'Could not save copied content to clipboard history',
+        e,
+      );
       // Don't throw - clipboard monitoring should continue even if save fails
+      return false;
     }
   }
 
@@ -548,10 +758,16 @@ class ClipboardService {
 
       await _pocketBaseService.createClipboardItemWithImage(
           imageData, filename);
+      _beat();
       print('✅ Screenshot saved: $filename');
+      _registerSuccess();
       return true;
     } catch (e) {
       print('Error saving image clipboard item: $e');
+      _registerFailure(
+        'Could not save copied image to clipboard history',
+        e,
+      );
       return false;
     }
   }

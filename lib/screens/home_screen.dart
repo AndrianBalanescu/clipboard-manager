@@ -7,6 +7,7 @@ import '../models/dock_layout.dart';
 import '../providers/clipboard_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/view_provider.dart';
+import '../services/clipboard_service.dart';
 import '../utils/theme.dart';
 import '../widgets/clipboard_filter_panel.dart';
 import '../widgets/clipboard_grid_view.dart';
@@ -41,6 +42,11 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
       final cp = context.read<ClipboardProvider>();
       final vp = context.read<ViewProvider>();
       cp.refresh();
+      // TextField's controller is intentionally not persisted, so do not let
+      // an old native/macOS search restoration leave the fresh provider with
+      // an empty clipboard filter after a restart.
+      _searchController.clear();
+      cp.setSearchQuery(null);
       // Sync persisted paste-stack order into the clipboard provider
       final order = vp.pasteStackOrder == 'lifo'
           ? PasteStackOrder.lifo
@@ -167,8 +173,8 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color:
-                        AppTheme.baseDark.withValues(alpha: isDark ? 0.55 : 0.20),
+                    color: AppTheme.baseDark
+                        .withValues(alpha: isDark ? 0.55 : 0.20),
                     blurRadius: 32,
                     spreadRadius: 4,
                     offset: const Offset(0, 12),
@@ -190,50 +196,171 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
                         ? const Center(
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : provider.filteredItems.isEmpty
-                            ? _buildEmptyState(isDark, provider)
-                            : RefreshIndicator(
-                                onRefresh: () => provider.refresh(),
-                                child: ClipboardGridView(
-                                  scrollController: _scrollController,
-                                  items: provider.filteredItems,
-                                  onItemDetail: (item) {
-                                    Navigator.push(
-                                      context,
-                                      MaterialPageRoute(
-                                        builder: (_) =>
-                                            ItemDetailScreen(item: item),
-                                      ),
-                                    );
-                                  },
-                                  onItemEdit: (item) {
-                                    Navigator.push(
-                                      context,
-                                      MaterialPageRoute(
-                                        builder: (_) => ItemDetailScreen(
-                                          item: item,
-                                          startInEditMode: true,
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                  onItemCopy: (item) {
-                                    provider.copyItem(item);
-                                    if (!viewProvider.isPinned) {
-                                      windowManager.hide();
-                                    } else {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text('Copied to clipboard'),
-                                          duration: Duration(milliseconds: 900),
-                                          behavior: SnackBarBehavior.floating,
-                                        ),
-                                      );
-                                    }
-                                  },
-                                  onItemDelete: (id) => provider.deleteItem(id),
+                        : provider.filteredItems.isEmpty &&
+                                provider.error != null
+                            ? Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.cloud_off_outlined),
+                                    const SizedBox(height: 8),
+                                    const Text(
+                                        'Could not load clipboard history'),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      provider.error!,
+                                      textAlign: TextAlign.center,
+                                      maxLines: 3,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          Theme.of(context).textTheme.bodySmall,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    TextButton(
+                                      onPressed: provider.refresh,
+                                      child: const Text('Retry'),
+                                    ),
+                                  ],
                                 ),
-                              ),
+                              )
+                            : provider.filteredItems.isEmpty &&
+                                    provider.searchQuery != null &&
+                                    provider.hasMore
+                                ? _buildSearchPageState(provider)
+                                : provider.filteredItems.isEmpty
+                                    ? _buildEmptyState(isDark, provider)
+                                    : RefreshIndicator(
+                                        onRefresh: () => provider.refresh(),
+                                        child: Stack(
+                                          children: [
+                                            ClipboardGridView(
+                                              scrollController:
+                                                  _scrollController,
+                                              items: provider.filteredItems,
+                                              onItemDetail: (item) {
+                                                Navigator.push(
+                                                  context,
+                                                  MaterialPageRoute(
+                                                    builder: (_) =>
+                                                        ItemDetailScreen(
+                                                            item: item),
+                                                  ),
+                                                );
+                                              },
+                                              onItemEdit: (item) {
+                                                Navigator.push(
+                                                  context,
+                                                  MaterialPageRoute(
+                                                    builder: (_) =>
+                                                        ItemDetailScreen(
+                                                      item: item,
+                                                      startInEditMode: true,
+                                                    ),
+                                                  ),
+                                                );
+                                              },
+                                              onItemCopy: (item) {
+                                                provider.copyItem(item);
+                                                if (!viewProvider.isPinned) {
+                                                  windowManager.hide();
+                                                } else {
+                                                  ScaffoldMessenger.of(context)
+                                                      .showSnackBar(
+                                                    const SnackBar(
+                                                      content: Text(
+                                                          'Copied to clipboard'),
+                                                      duration: Duration(
+                                                          milliseconds: 900),
+                                                      behavior: SnackBarBehavior
+                                                          .floating,
+                                                    ),
+                                                  );
+                                                }
+                                              },
+                                              onItemDelete: (id) =>
+                                                  provider.deleteItem(id),
+                                            ),
+                                            if (provider.filteredItems.length >=
+                                                    200 ||
+                                                (provider.searchQuery
+                                                            ?.isEmpty ??
+                                                        true) &&
+                                                    provider.hasMore ||
+                                                provider.isLoadingMore)
+                                              Positioned(
+                                                left: 0,
+                                                right: 0,
+                                                bottom: 54,
+                                                child: Center(
+                                                  child: Material(
+                                                    color: Theme.of(context)
+                                                        .colorScheme
+                                                        .surface
+                                                        .withValues(
+                                                            alpha: 0.92),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            20),
+                                                    elevation: 3,
+                                                    child: Padding(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 10,
+                                                          vertical: 2),
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: [
+                                                          if (provider
+                                                              .isLoadingMore)
+                                                            const SizedBox(
+                                                              width: 14,
+                                                              height: 14,
+                                                              child:
+                                                                  CircularProgressIndicator(
+                                                                      strokeWidth:
+                                                                          2),
+                                                            )
+                                                          else
+                                                            const Icon(
+                                                                Icons
+                                                                    .more_horiz,
+                                                                size: 16),
+                                                          const SizedBox(
+                                                              width: 6),
+                                                          Text(
+                                                            provider.isLoadingMore
+                                                                ? 'Loading more clips…'
+                                                                : 'More history available',
+                                                            style: Theme.of(
+                                                                    context)
+                                                                .textTheme
+                                                                .labelSmall,
+                                                          ),
+                                                          if ((provider
+                                                                      .searchQuery
+                                                                      ?.isEmpty ??
+                                                                  true) &&
+                                                              provider
+                                                                  .hasMore &&
+                                                              !provider
+                                                                  .isLoadingMore)
+                                                            TextButton(
+                                                              onPressed:
+                                                                  provider
+                                                                      .loadMore,
+                                                              child: const Text(
+                                                                  'Load more'),
+                                                            ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
                   ),
                 ],
               ),
@@ -329,6 +456,9 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             // Full screen button
             _buildFullScreenButton(viewProvider, isDark),
             const SizedBox(width: 4),
+
+            // Red banner the moment capture stops recording
+            _CaptureHealthPill(service: provider.clipboardService),
 
             // Library menu
             _buildLibraryMenu(context, isDark),
@@ -460,7 +590,8 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
                     icon: Icons.checklist_rounded,
                     isActive: provider.selectionMode,
                     activeColor: AppTheme.primaryColor,
-                    tooltip: "Batch select mode: tag, delete, or organize items",
+                    tooltip:
+                        "Batch select mode: tag, delete, or organize items",
                     onTap: () => provider.toggleSelectionMode(),
                     isDark: isDark,
                   ),
@@ -498,12 +629,22 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             mainAxisSize: MainAxisSize.min,
             children: [
               // Items Count & Status
-              Container(
-                width: 5.5,
-                height: 5.5,
-                decoration: const BoxDecoration(
-                  color: AppTheme.emeraldColor,
-                  shape: BoxShape.circle,
+              ValueListenableBuilder<int>(
+                valueListenable: provider.clipboardService.captureHealth,
+                builder: (context, failures, _) => Tooltip(
+                  message: failures == 0
+                      ? 'Clipboard capture is running'
+                      : 'Clipboard capture is failing ($failures consecutive)',
+                  child: Container(
+                    width: 5.5,
+                    height: 5.5,
+                    decoration: BoxDecoration(
+                      color: failures == 0
+                          ? AppTheme.emeraldColor
+                          : AppTheme.coralColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(width: 5),
@@ -531,6 +672,9 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
                 margin: const EdgeInsets.symmetric(horizontal: 6),
                 color: dividerColor,
               ),
+
+              // Red banner the moment capture stops recording
+              _CaptureHealthPill(service: provider.clipboardService),
 
               // Pin Button
               _buildPinButton(viewProvider, isDark),
@@ -574,9 +718,7 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
               ? AppTheme.accentColor.withValues(alpha: 0.65)
               : (hasQuery
                   ? AppTheme.primaryColor.withValues(alpha: 0.65)
-                  : (isDark
-                      ? AppTheme.borderDark
-                      : AppTheme.borderLight)),
+                  : (isDark ? AppTheme.borderDark : AppTheme.borderLight)),
           width: 1.0,
         ),
       ),
@@ -753,9 +895,12 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
           ),
           child: Center(
             child: Icon(
-              isFullScreen ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+              isFullScreen
+                  ? Icons.fullscreen_exit_rounded
+                  : Icons.fullscreen_rounded,
               size: 15,
-              color: isFullScreen ? AppTheme.primaryColor : AppTheme.textSecondary,
+              color:
+                  isFullScreen ? AppTheme.primaryColor : AppTheme.textSecondary,
             ),
           ),
         ),
@@ -1152,6 +1297,52 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
     );
   }
 
+  Widget _buildSearchPageState(ClipboardProvider provider) {
+    final loading = provider.isLoadingMore;
+    final query = provider.searchQuery ?? '';
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.search_off_rounded,
+            size: 42,
+            color: AppTheme.iconMutedDark,
+          ),
+          const SizedBox(height: 10),
+          Text(
+            loading
+                ? 'Searching more clipboard history…'
+                : 'No matches for "$query" in this page',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Older clipboard pages may still contain matches.',
+            style: TextStyle(fontSize: 12, color: AppTheme.textFaint),
+          ),
+          const SizedBox(height: 8),
+          loading
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : OutlinedButton.icon(
+                  onPressed: provider.loadMore,
+                  icon: const Icon(Icons.history_rounded, size: 16),
+                  label: const Text('Search older clips'),
+                ),
+        ],
+      ),
+    );
+  }
+
   // ── Workspace Picker Dialog ──
   void _showWorkspacePicker(
     BuildContext context,
@@ -1379,6 +1570,64 @@ class _BatchActionButton extends StatelessWidget {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
       ),
       onPressed: enabled ? onPressed : null,
+    );
+  }
+}
+
+/// Red, unmissable "CAPTURE DOWN" pill. Hidden while capture is healthy, so it
+/// adds no noise to the header; it appears the moment the watcher starts
+/// failing. This is the fallback signal when notification permission is denied.
+class _CaptureHealthPill extends StatelessWidget {
+  const _CaptureHealthPill({required this.service});
+
+  final ClipboardService service;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: service.captureHealth,
+      builder: (context, failures, _) {
+        if (failures == 0) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.only(right: 4),
+          child: Tooltip(
+            message: 'Clipboard capture is failing ($failures consecutive). '
+                'Click to open Diagnostics → Logs.',
+            child: InkWell(
+              onTap: () => DiagnosticsBar.open(context, tab: 2),
+              borderRadius: BorderRadius.circular(6),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                decoration: BoxDecoration(
+                  color: AppTheme.coralColor.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: AppTheme.coralColor.withValues(alpha: 0.55),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.warning_amber_rounded,
+                        size: 12, color: AppTheme.coralColor),
+                    const SizedBox(width: 4),
+                    Text(
+                      'CAPTURE DOWN · $failures',
+                      style: const TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.3,
+                        color: AppTheme.coralColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

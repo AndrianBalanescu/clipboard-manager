@@ -93,7 +93,8 @@ class NetworkEntry {
 
   /// Like [failed] but includes soft outcomes — used by the UI to colour a
   /// probe's non-2xx status neutrally instead of red.
-  bool get isFailureLike => error != null || (statusCode != null && statusCode! >= 400);
+  bool get isFailureLike =>
+      error != null || (statusCode != null && statusCode! >= 400);
 
   String get host {
     final uri = Uri.tryParse(url);
@@ -159,12 +160,22 @@ class DiagnosticsService extends ChangeNotifier {
   int get warnLogCount => _logs.where((l) => l.level == DiagLevel.warn).length;
 
   /// Completed requests grouped by HTTP status class (2xx, 4xx, ...).
+  ///
+  /// Non-HTTP tasks recorded via [trackTask] have no status code and no error
+  /// (a successful rerank/embedding call, for example). They are grouped under
+  /// `task` instead of being force-unwrapped — that null check used to throw
+  /// while the Diagnostics panel was building and blanked the whole dialog.
   Map<String, int> get statusBreakdown {
     final counts = <String, int>{};
     for (final entry in _network) {
-      final key = entry.error != null
-          ? 'network'
-          : '${(entry.statusCode! ~/ 100)}xx';
+      final String key;
+      if (entry.error != null) {
+        key = 'network';
+      } else if (entry.statusCode == null) {
+        key = 'task';
+      } else {
+        key = '${entry.statusCode! ~/ 100}xx';
+      }
       counts[key] = (counts[key] ?? 0) + 1;
     }
     return counts;
@@ -244,8 +255,7 @@ class DiagnosticsService extends ChangeNotifier {
     if (notify) _scheduleNotify();
   }
 
-  void debug(String tag, String message) =>
-      log(DiagLevel.debug, tag, message);
+  void debug(String tag, String message) => log(DiagLevel.debug, tag, message);
   void info(String tag, String message) => log(DiagLevel.info, tag, message);
   void warn(String tag, String message, {Object? error}) =>
       log(DiagLevel.warn, tag, message, error: error);
@@ -269,8 +279,7 @@ class DiagnosticsService extends ChangeNotifier {
 
     final rawMessage = record['message']?.toString() ?? '';
     final rawDetails = record['details']?.toString() ?? '';
-    final createdAt =
-        DateTime.tryParse(record['created_at']?.toString() ?? '');
+    final createdAt = DateTime.tryParse(record['created_at']?.toString() ?? '');
     final redact = SecretRedactionService.instance;
 
     _logs.add(DiagLogEntry(
@@ -487,14 +496,13 @@ class DiagnosticsService extends ChangeNotifier {
 
     final previousFlutterHandler = FlutterError.onError;
     FlutterError.onError = (FlutterErrorDetails details) {
-      final stackText = details.stack == null
-          ? ''
-          : '\n${details.stack.toString().split('\n').take(12).join('\n')}';
       log(
         DiagLevel.error,
         'flutter',
-        '${details.exceptionAsString()}$stackText',
-        error: details.exception,
+        details.exceptionAsString(),
+        error: details.stack == null
+            ? details.exception
+            : '${details.exception}\n${details.stack}',
         notify: false,
       );
       if (previousFlutterHandler != null) {
@@ -509,7 +517,7 @@ class DiagnosticsService extends ChangeNotifier {
         DiagLevel.error,
         'uncaught',
         'Uncaught asynchronous error',
-        error: error,
+        error: '$error\n$stack',
       );
       // Keep the desktop app alive: the user can read the failure in the
       // Logs tab instead of the process dying with a console-only trace.

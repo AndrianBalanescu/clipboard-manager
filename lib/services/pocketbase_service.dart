@@ -162,12 +162,18 @@ class PocketBaseService {
         }
       }
 
-      final result = await _pb.collection('clipboard').getList(
+      final result = await _pb
+          .collection('clipboard')
+          .getList(
             page: page,
             perPage: perPage,
             filter: finalFilter,
             sort: sort ?? '-created_at',
-          );
+          )
+          // The capture loop calls this on every pasteboard change. If the
+          // embedded server accepts the socket but never answers (wedged hook,
+          // locked SQLite) an unbounded await would silently stop capture.
+          .timeout(const Duration(seconds: 12));
 
       // Parse records safely - skip any that fail
       final items = <ClipboardItem>[];
@@ -208,18 +214,25 @@ class PocketBaseService {
     try {
       // PocketBase send() returns data directly on success, throws on error
       // Note: Hook expects 'content' field, not 'text'
-      final responseData = await _pb.send(
-        '/api/clipboard',
-        method: 'POST',
-        headers: headers,
-        body: bodyMap,
+      final responseData = await _withAuth(
+        () => _pb
+            .send(
+              '/api/clipboard',
+              method: 'POST',
+              headers: headers,
+              body: bodyMap,
+            )
+            .timeout(const Duration(seconds: 12)),
       ) as Map<String, dynamic>;
 
       final recordId = responseData['id'] as String;
 
       // Fetch the created record to return full ClipboardItem
       try {
-        final record = await _pb.collection('clipboard').getOne(recordId);
+        final record = await _pb
+            .collection('clipboard')
+            .getOne(recordId)
+            .timeout(const Duration(seconds: 8));
         return ClipboardItem.fromRecord(record);
       } catch (e) {
         print('Error parsing created record, but item was saved: $e');
@@ -232,9 +245,8 @@ class PocketBaseService {
         );
       }
     } catch (e) {
+      // Never echo the captured text: it is the user's clipboard.
       print('Error creating clipboard item via hooks: $e');
-      print('Request body: ${jsonEncode(bodyMap)}');
-      print('Headers: $headers');
       rethrow;
     }
   }
@@ -248,30 +260,42 @@ class PocketBaseService {
       // Use the hooks endpoint with multipart form data
       final uri = Uri.parse('$_baseUrl/api/clipboard');
 
-      final request = http.MultipartRequest('POST', uri);
-
-      // Add auth header if authenticated
-      if (_pb.authStore.isValid) {
-        request.headers['Authorization'] = _pb.authStore.token;
+      // Build a fresh request per attempt so a re-auth retry carries the new
+      // token instead of the stale one captured at build time.
+      Future<http.Response> sendOnce() async {
+        final request = http.MultipartRequest('POST', uri);
+        if (_pb.authStore.isValid) {
+          request.headers['Authorization'] = _pb.authStore.token;
+        }
+        request.files.add(http.MultipartFile.fromBytes(
+          'file',
+          imageData,
+          filename: filename,
+        ));
+        final streamed = await request.send();
+        return http.Response.fromStream(streamed);
       }
 
-      // Add the file
-      request.files.add(http.MultipartFile.fromBytes(
-        'file',
-        imageData,
-        filename: filename,
-      ));
-
-      final response = await DiagnosticsService.instance.trackRequest(
+      var response = await DiagnosticsService.instance.trackRequest(
         'POST',
         uri,
         note: 'image upload ($filename)',
         requestBody: '${imageData.length} bytes',
-        send: () async {
-          final streamed = await request.send();
-          return http.Response.fromStream(streamed);
-        },
+        send: sendOnce,
       );
+
+      // A stale superuser session returns 401/403 as a response, not an
+      // exception, so the generic _withAuth guard cannot catch it here.
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        await _reauthenticate();
+        response = await DiagnosticsService.instance.trackRequest(
+          'POST',
+          uri,
+          note: 'image upload retry after re-auth ($filename)',
+          requestBody: '${imageData.length} bytes',
+          send: sendOnce,
+        );
+      }
 
       if (response.statusCode == 200) {
         final responseData = jsonDecode(response.body) as Map<String, dynamic>;
@@ -279,7 +303,10 @@ class PocketBaseService {
 
         // Fetch the created record
         try {
-          final record = await _pb.collection('clipboard').getOne(recordId);
+          final record = await _pb
+              .collection('clipboard')
+              .getOne(recordId)
+              .timeout(const Duration(seconds: 8));
           return ClipboardItem.fromRecord(record);
         } catch (e) {
           print('Error fetching created image record: $e');

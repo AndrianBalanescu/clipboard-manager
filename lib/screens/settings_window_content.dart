@@ -2157,7 +2157,7 @@ class _DataPaneState extends State<_DataPane> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(24, 24, 24, 24),
       children: [
-        _Section(title: 'In-Memory History', children: [
+        _Section(title: 'History Limit', children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             child: Column(
@@ -2168,8 +2168,8 @@ class _DataPaneState extends State<_DataPane> {
                     Expanded(
                       child: Text(
                         cp.historyLimit == 0
-                            ? 'Unlimited (full history kept in memory)'
-                            : 'Keep the newest ${cp.historyLimit} items in memory',
+                            ? 'Unlimited history'
+                            : 'Keep the newest ${cp.historyLimit} clips; older clips are deleted',
                         style: const TextStyle(
                             fontSize: 13, fontWeight: FontWeight.w500),
                       ),

@@ -4,6 +4,7 @@ import Vision
 import ImageIO
 import Carbon
 import ServiceManagement
+import UserNotifications
 import desktop_multi_window
 
 @main
@@ -13,8 +14,21 @@ class AppDelegate: FlutterAppDelegate {
   private var shortcutProbeCounter: UInt32 = 0
   private var registeredShortcuts: [UInt32: EventHotKeyRef] = [:]
   private var shortcutEventHandler: EventHandlerRef?
-  private var shortcutChannels: [FlutterMethodChannel] = []
+  private var shortcutChannels: [WeakFlutterChannel] = []
   private var statusItem: NSStatusItem?
+
+  /// Cross-process signal: "the user launched the app again, bring the dock up".
+  /// The resident instance is an accessory with a hidden window, so a plain
+  /// `activate()` shows nothing and the user concludes the app never started.
+  private static let showWindowNotification =
+    Notification.Name("com.example.clipboardManager.showMainWindow")
+
+  /// macOS suppresses notification banners while the app is active unless a
+  /// `UNUserNotificationCenterDelegate` explicitly presents them. The clipboard
+  /// dock is always-on-top, so without this the capture-failure notifications
+  /// would be invisible in exactly the state where the user is looking at the
+  /// app — the opposite of the intent.
+  private let notificationPresenter = ForegroundNotificationPresenter()
 
   /// Flutter's debug runner can launch the bundle directly, bypassing macOS's
   /// normal LaunchServices single-instance handoff. Refuse that duplicate
@@ -27,7 +41,33 @@ class AppDelegate: FlutterAppDelegate {
     ).filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
     guard let existing = otherInstances.first else { return false }
     existing.activate(options: [.activateIgnoringOtherApps])
+    // Wake the resident instance's dock window. Without this the second launch
+    // looks like a no-op: the app is an accessory, its window is hidden, and
+    // activating an accessory shows nothing.
+    DistributedNotificationCenter.default().postNotificationName(
+      Self.showWindowNotification,
+      object: nil,
+      userInfo: nil,
+      deliverImmediately: true
+    )
     return true
+  }
+
+  @objc private func handleShowWindowNotification(_ note: Notification) {
+    // Show natively instead of routing through Dart's toggle: the resident
+    // instance is an accessory whose window is hidden, and a toggle whose
+    // visibility state is stale would hide it again (nothing appears).
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      NSLog("👋 Second launch detected; revealing the clipboard dock")
+      if let window = self.mainFlutterWindow {
+        window.setIsVisible(true)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+      } else {
+        self.showMainWindow()
+      }
+    }
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -64,7 +104,7 @@ class AppDelegate: FlutterAppDelegate {
   /// Sub-engines (settings window etc.) register channels too; only the main
   /// engine may spawn/focus the settings window.
   @objc private func openPreferencesFromMenu(_ sender: Any?) {
-    guard let channel = shortcutChannels.first else {
+    guard let channel = liveShortcutChannels().first else {
       NSLog("⚠️ No shortcut channel registered; cannot forward ⌘, to Flutter")
       return
     }
@@ -73,12 +113,25 @@ class AppDelegate: FlutterAppDelegate {
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
     if activateExistingInstanceIfNeeded() {
+      // Give the distributed notification a moment to be delivered before this
+      // process exits; the resident instance is the one that shows the window.
+      Thread.sleep(forTimeInterval: 0.25)
       NSApp.terminate(nil)
       return
     }
     NSApp.setActivationPolicy(.accessory)
     setupStatusItem()
     selfHealLaunchAtLogin()
+    UNUserNotificationCenter.current().delegate = notificationPresenter
+
+    // A second launch (Dock/Finder/`open`) must reveal the resident dock.
+    DistributedNotificationCenter.default().addObserver(
+      self,
+      selector: #selector(handleShowWindowNotification(_:)),
+      name: Self.showWindowNotification,
+      object: nil
+    )
+    NSLog("👀 Listening for second-launch reveal notifications")
 
     guard let controller = mainFlutterWindow?.contentViewController as? FlutterViewController else {
       return
@@ -226,6 +279,13 @@ class AppDelegate: FlutterAppDelegate {
     NSApp.terminate(nil)
   }
 
+  /// Prunes channels whose engine was torn down (secondary windows) so
+  /// broadcasts do not accumulate dead references for the life of the process.
+  private func liveShortcutChannels() -> [FlutterMethodChannel] {
+    shortcutChannels.removeAll { $0.channel == nil }
+    return shortcutChannels.compactMap { $0.channel }
+  }
+
   private func installAppChannels(messenger: FlutterBinaryMessenger) {
     let ocrChannel = FlutterMethodChannel(
       name: "clipboard_app/ocr",
@@ -236,7 +296,7 @@ class AppDelegate: FlutterAppDelegate {
       name: "clipboard_app/shortcuts",
       binaryMessenger: messenger
     )
-    shortcutChannels.append(shortcutChannel)
+    shortcutChannels.append(WeakFlutterChannel(shortcutChannel))
 
     let pasteboardChannel = FlutterMethodChannel(
       name: "clipboard_app/pasteboard",
@@ -262,6 +322,48 @@ class AppDelegate: FlutterAppDelegate {
           result(urls.map { $0.absoluteString }.joined(separator: "\n"))
         } else {
           result(nil)
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    let notificationsChannel = FlutterMethodChannel(
+      name: "clipboard_app/notifications",
+      binaryMessenger: messenger
+    )
+
+    notificationsChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "requestAuthorization":
+        if #available(macOS 10.14, *) {
+          UNUserNotificationCenter.current().requestAuthorization(
+            options: [.alert, .sound]
+          ) { granted, _ in
+            DispatchQueue.main.async { result(granted) }
+          }
+        } else {
+          result(false)
+        }
+      case "show":
+        let args = call.arguments as? [String: Any] ?? [:]
+        let title = args["title"] as? String ?? "ClipboardApp"
+        let body = args["body"] as? String ?? ""
+        if #available(macOS 10.14, *) {
+          let content = UNMutableNotificationContent()
+          content.title = title
+          content.body = body
+          content.sound = .default
+          let request = UNNotificationRequest(
+            identifier: UUID().uuidString,
+            content: content,
+            trigger: nil
+          )
+          UNUserNotificationCenter.current().add(request) { error in
+            DispatchQueue.main.async { result(error == nil) }
+          }
+        } else {
+          result(false)
         }
       default:
         result(FlutterMethodNotImplemented)
@@ -302,7 +404,7 @@ class AppDelegate: FlutterAppDelegate {
         result(true)
       case "notifyViewSync":
         let payload = call.arguments as? [String: Any] ?? [:]
-        for channel in self.shortcutChannels {
+        for channel in self.liveShortcutChannels() {
           channel.invokeMethod("viewSyncChanged", arguments: payload)
         }
         result(true)
@@ -535,7 +637,7 @@ class AppDelegate: FlutterAppDelegate {
       return OSStatus(eventNotHandledErr)
     }
 
-    for channel in shortcutChannels {
+    for channel in liveShortcutChannels() {
       channel.invokeMethod("shortcutPressed", arguments: [
         "id": Int(hotKeyID.id),
       ])
@@ -557,7 +659,7 @@ class AppDelegate: FlutterAppDelegate {
   @objc private func toggleMainWindow() {
     guard let window = mainFlutterWindow else { return }
     if window.isVisible {
-      if let channel = shortcutChannels.first {
+      if let channel = liveShortcutChannels().first {
         channel.invokeMethod("toggleApp", arguments: nil)
       } else {
         window.orderOut(nil)
@@ -568,7 +670,7 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   private func showMainWindow() {
-    if let channel = shortcutChannels.first {
+    if let channel = liveShortcutChannels().first {
       channel.invokeMethod("toggleApp", arguments: nil)
     } else if let window = mainFlutterWindow {
       window.setIsVisible(true)
@@ -586,4 +688,33 @@ private func shortcutEventHandlerCallback(
   guard let userData else { return OSStatus(eventNotHandledErr) }
   let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
   return delegate.handleShortcutEvent(event)
+}
+
+/// Presents notifications even while the app is frontmost. Without a delegate,
+/// macOS drops banners for an active app, which is the normal state for the
+/// always-on-top clipboard dock.
+private final class ForegroundNotificationPresenter: NSObject,
+  UNUserNotificationCenterDelegate {
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler:
+      @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    if #available(macOS 11.0, *) {
+      completionHandler([.banner, .sound])
+    } else {
+      completionHandler([.alert, .sound])
+    }
+  }
+}
+
+/// Weak box so per-engine method channels can be pruned once the engine that
+/// owned them is gone (secondary windows are created and destroyed at runtime).
+private final class WeakFlutterChannel {
+  weak var channel: FlutterMethodChannel?
+
+  init(_ channel: FlutterMethodChannel) {
+    self.channel = channel
+  }
 }

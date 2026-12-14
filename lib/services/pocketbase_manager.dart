@@ -39,6 +39,48 @@ class PocketBaseManager {
     }
   }
 
+  /// Return true only when the PocketBase process listening on the app port
+  /// advertises this manager's data directory. A TCP health check alone cannot
+  /// distinguish the sandboxed installed app from a non-sandboxed dev build.
+  Future<bool> _serverUsesDataDir(String dataDir) async {
+    if (!Platform.isMacOS && !Platform.isLinux) return false;
+    try {
+      final listeners = await Process.run(
+        'lsof',
+        ['-nP', '-t', '-iTCP:127.0.0.1:$_defaultPort', '-sTCP:LISTEN'],
+      );
+      if (listeners.exitCode != 0) return false;
+
+      for (final pid in listeners.stdout
+          .toString()
+          .split('\n')
+          .map((value) => value.trim())
+          .where((value) => value.isNotEmpty)) {
+        final process = await Process.run('ps', ['-p', pid, '-o', 'command=']);
+        final command = process.stdout.toString();
+        if (process.exitCode == 0 &&
+            command.contains('pocketbase') &&
+            command.contains('--dir=$dataDir')) {
+          return true;
+        }
+      }
+    } catch (e) {
+      print('⚠️ Could not verify PocketBase data directory: $e');
+    }
+    return false;
+  }
+
+  Future<bool> _waitForPortRelease({
+    Duration timeout = const Duration(seconds: 12),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (!await isServerRunning()) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+    }
+    return !await isServerRunning();
+  }
+
   /// Detect system architecture (arm64 or amd64)
   Future<String> _detectArchitecture() async {
     try {
@@ -308,7 +350,10 @@ class PocketBaseManager {
       for (final sub in const ['pb_migrations', 'pb_hooks']) {
         final subDir = Directory(path.join(dbDir.path, sub));
         if (await subDir.exists()) {
-          await subDir.list().take(1).toList(); // forces the denied read to fail
+          await subDir
+              .list()
+              .take(1)
+              .toList(); // forces the denied read to fail
           return true;
         }
       }
@@ -425,7 +470,9 @@ class PocketBaseManager {
   }) async {
     try {
       final newDb = File(path.join(newAppDataDir, 'pb_data', 'data.db'));
-      if (await newDb.exists()) return false; // already migrated or fresh install
+      if (await newDb.exists()) {
+        return false; // already migrated or fresh install
+      }
 
       final legacyDirPath = legacyDbDirOverride ??
           (Platform.isMacOS || Platform.isLinux
@@ -447,7 +494,8 @@ class PocketBaseManager {
       // instance must never block startup the way the original in-place copy
       // did. Timing out leaves the app with a fresh database instead of hanging.
       var migrated = true;
-      await _copyDirectory(legacyData, Directory(path.join(newAppDataDir, 'pb_data')))
+      await _copyDirectory(
+              legacyData, Directory(path.join(newAppDataDir, 'pb_data')))
           .timeout(timeoutOverride ?? legacyMigrationTimeout, onTimeout: () {
         migrated = false;
         print('⚠️ Legacy database migration timed out; continuing with the new '
@@ -482,7 +530,8 @@ class PocketBaseManager {
     String? siblingAppDataDirOverride,
   }) async {
     try {
-      final currentDb = File(path.join(currentAppDataDir, 'pb_data', 'data.db'));
+      final currentDb =
+          File(path.join(currentAppDataDir, 'pb_data', 'data.db'));
       if (await currentDb.exists()) return false; // we already have data
 
       String? siblingDirPath = siblingAppDataDirOverride;
@@ -502,22 +551,28 @@ class PocketBaseManager {
           final containersIdx = segments.indexOf('Containers');
           if (containersIdx != -1 && containersIdx + 1 < segments.length) {
             final bundleId = segments[containersIdx + 1];
-            siblingDirPath = path.join(home, 'Library', 'Application Support',
-                bundleId, bundleName);
+            siblingDirPath = path.join(
+                home, 'Library', 'Application Support', bundleId, bundleName);
           }
         } else {
           // Non-sandboxed now: sibling is the sandboxed container tree
           // ~/Library/Containers/<bundle-id>/Data/Library/Application Support/<bundle>/db
           final bundleName = segments.last;
-          final bundleId = segments.length >= 2
-              ? segments[segments.length - 2]
-              : null;
+          final bundleId =
+              segments.length >= 2 ? segments[segments.length - 2] : null;
           final bundleIdSafe =
               bundleName.isNotEmpty && bundleId != null ? bundleId : null;
           if (bundleIdSafe != null && bundleIdSafe.isNotEmpty) {
             siblingDirPath = path.join(
-                home, 'Library', 'Containers', bundleIdSafe, 'Data', 'Library',
-                'Application Support', bundleName, bundleName);
+                home,
+                'Library',
+                'Containers',
+                bundleIdSafe,
+                'Data',
+                'Library',
+                'Application Support',
+                bundleName,
+                bundleName);
           }
         }
       }
@@ -612,11 +667,27 @@ class PocketBaseManager {
 
     // SINGLE INSTANCE ENFORCEMENT: Check if server is already running
     if (await isServerRunning()) {
-      print('✅ PocketBase server is already running on port $_defaultPort');
-      print('   Using existing server instance.');
-      _isRunning = true; // Mark as running even though we didn't start it
-      _weStartedServer = false; // But mark that we didn't start it
-      return true; // Return true - server is available
+      // A port probe only proves that *some* PocketBase process is listening.
+      // In particular, the sandboxed installed app and a non-sandboxed debug
+      // build can resolve different Application Support databases while both
+      // default to :8099. Treating the other build's listener as ours made the
+      // installed app silently read the wrong clipboard history.
+      final ownsListener = await _serverUsesDataDir(_dataDir!);
+      if (ownsListener) {
+        print('✅ PocketBase server for $_dataDir is already running on '
+            'port $_defaultPort');
+        _isRunning = true;
+        _weStartedServer = false;
+        return true;
+      }
+
+      print('⚠️ Port $_defaultPort is occupied by PocketBase using another '
+          'data directory; refusing to show an unrelated clipboard history.');
+      if (!await _waitForPortRelease()) {
+        print('⚠️ Could not restart PocketBase for $_dataDir because '
+            'port $_defaultPort remains in use.');
+        return false;
+      }
     }
 
     if (_pocketBasePath == null) {
@@ -659,14 +730,18 @@ class PocketBaseManager {
             adminPassword = (await passwordFile.readAsString()).trim();
           } else {
             final rand = Random.secure();
-            const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+            const chars =
+                'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
             adminPassword = String.fromCharCodes(
-              Iterable.generate(24, (_) => chars.codeUnitAt(rand.nextInt(chars.length))),
+              Iterable.generate(
+                  24, (_) => chars.codeUnitAt(rand.nextInt(chars.length))),
             );
             await passwordFile.writeAsString(adminPassword);
             // Restrict permissions to owner read/write (Unix only)
             if (Platform.isMacOS || Platform.isLinux) {
-              try { await Process.run('chmod', ['600', passwordFile.path]); } catch (_) {}
+              try {
+                await Process.run('chmod', ['600', passwordFile.path]);
+              } catch (_) {}
             }
           }
           // `superuser upsert` is the robust primitive here: it creates the
@@ -896,6 +971,10 @@ class PocketBaseManager {
   /// True once [startServer] actually launched (or adopted) a live server for
   /// this process — i.e. the app is responsible for PocketBase being up.
   bool get isServing => _isRunning;
+
+  /// Local port the embedded server listens on. Used by the health probe in
+  /// main.dart so it does not have to duplicate the port constant.
+  String get port => _defaultPort;
 
   /// Get the PocketBase binary path (if found)
   String? get pocketBasePath => _pocketBasePath;

@@ -83,6 +83,627 @@ function isEnabledFlag(value) {
     value === null
   );
 }
+/**
+ * Parse a JSON-typed field as handed back by record.get() in the JSVM.
+ *
+ * The copied_at normalizer below documents that json fields can arrive as the
+ * RAW stored JSON bytes (an array of char codes) instead of a parsed object.
+ * That byte view breaks naive consumers: `|| {}` keeps the array and
+ * `{...bytes, ...result}` produces numeric-key garbage. This parser decodes
+ * char-code byte views back to text and re-parses, passing real objects,
+ * arrays, strings, and numbers through untouched.
+ */
+function parseJsonField(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "object") {
+    if (Array.isArray(raw)) {
+      if (raw.length === 0) return null;
+      let isByteView = true;
+      for (let i = 0; i < raw.length; i++) {
+        const v = raw[i];
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 255) {
+          isByteView = false;
+          break;
+        }
+      }
+      if (!isByteView) return raw;
+      try {
+        return JSON.parse(raw.map((c) => String.fromCharCode(c)).join(""));
+      } catch (_) {
+        return raw;
+      }
+    }
+    return raw;
+  }
+  if (typeof raw === "string") {
+    if (!raw.trim()) return null;
+    try {
+      return JSON.parse(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+  return null;
+}
+
+/**
+ * Object-shaped view of an ai json field value (null when the stored value is
+ * not a plain object — byte views that fail to decode, numeric key debris,
+ * etc. are never spread into an object).
+ */
+function aiObjectOf(value) {
+  const parsed = parseJsonField(value);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  return null;
+}
+
+/** Explicit opt-in check: undefined / null / "no" are NOT enabled. */
+function isExplicitlyEnabled(value) {
+  return value === true || value === 1 || value === "true" || value === "1" || value === "yes";
+}
+
+/** Shared API-key resolution chain (app_settings → env fallbacks). */
+function resolveAiApiKey() {
+  let apiKey = getAppSetting("ai_api_key") || getAppSetting("openrouter_api_key") || $os.getenv("OPENROUTER_API_KEY") || $os.getenv("AI_API_KEY");
+  if (typeof apiKey === "string") return apiKey.trim();
+  return apiKey;
+}
+
+/** Bounded text clip for LLM payloads (existing ~8000 char convention). */
+function clipForAi(text) {
+  const MAX_CONTENT_LENGTH = 8000;
+  if (typeof text !== "string") return "";
+  if (text.length > MAX_CONTENT_LENGTH) {
+    return text.substring(0, MAX_CONTENT_LENGTH) + "\n\n[CONTENT TRUNCATED - original was " + text.length + " chars]";
+  }
+  return text;
+}
+
+// ============================================================================
+// VISION SUPPORT (opt-in via app_settings; the settings UI is owned by the
+// desktop client / root coordinator).
+//
+//   ai_vision_enabled — must be explicitly true to allow image payloads
+//   ai_vision_model   — explicitly configured vision-capable model
+//
+// Only the MODEL changes for vision requests: endpoint, key, and headers all
+// come from the same effective getAiConfig() resolution as text analysis, so
+// configured endpoint/key pairs are never silently swapped.
+// ============================================================================
+
+const MAX_VISION_FILE_BYTES = 10 * 1024 * 1024; // 10 MB raw image cap
+
+const VISION_MIME_BY_EXT = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function visionSettings() {
+  const enabled = isExplicitlyEnabled(getAppSetting("ai_vision_enabled"));
+  let model = getAppSetting("ai_vision_model");
+  if (typeof model === "string") {
+    model = model.replace(/^["']+|["']+$/g, "").trim();
+  } else if (model && typeof model === "object") {
+    model = null;
+  }
+  return { enabled: enabled && !!model, model: model || null };
+}
+
+function imageMimeFromFilename(filename) {
+  if (!filename) return null;
+  const name = String(filename).toLowerCase();
+  const dot = name.lastIndexOf(".");
+  if (dot === -1) return null;
+  return VISION_MIME_BY_EXT[name.substring(dot + 1)] || null;
+}
+
+/** Cheap magic-byte sanity check (catches empty/zeroed buffers, not a decoder). */
+function looksLikeImageBytes(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  return (
+    (bytes[0] === 0x89 && bytes[1] === 0x50) || // PNG
+    (bytes[0] === 0xff && bytes[1] === 0xd8) || // JPEG
+    (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) || // GIF
+    (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57) // RIFF/WEBP
+  );
+}
+
+/**
+ * Read a stored record file as raw bytes.
+ *
+ * 1) Preferred: the PocketBase storage SDK ($app.newFilesystem().getReader,
+ *    fileKey = "{collectionId}/{recordId}/{filename}") — the backend-agnostic
+ *    safe API from db/types.d.ts; works for local AND S3-backed storage with
+ *    no path guessing. blob.Reader.read() mutates a Go byte slice; a plain JS
+ *    array may not reflect the read in this JSVM build, so the payload is
+ *    verified via magic bytes and the disk path is the fallback.
+ * 2) Fallback: absolute read under $app.dataDir() — the previous cwd-relative
+ *    "pb_data/storage/..." guesses broke depending on how PocketBase launched.
+ *
+ * Returns { bytes, tooLarge, reason }; enforces maxBytes on the reported size
+ * BEFORE reading (no memory spike for oversized files).
+ */
+function readStoredImageBytes(record, filename, maxBytes) {
+  const fileKey = `${record.collection().id}/${record.id}/${filename}`;
+
+  try {
+    const fsys = $app.newFilesystem();
+    try {
+      if (fsys.exists(fileKey)) {
+        const reader = fsys.getReader(fileKey);
+        try {
+          const size = reader.size();
+          if (maxBytes && size > maxBytes) {
+            return { bytes: null, tooLarge: true, reason: `size ${size}B > cap` };
+          }
+          const buf = new Array(size > 0 ? size : 1);
+          const read = reader.read(buf);
+          if (read > 0) {
+            const bytes = buf.slice(0, read);
+            if (looksLikeImageBytes(bytes)) {
+              return { bytes: bytes, tooLarge: false, reason: null };
+            }
+            console.warn(`readStoredImageBytes: SDK read of ${fileKey} did not look like image bytes; falling back to disk read`);
+          }
+        } finally {
+          reader.close();
+        }
+      }
+    } finally {
+      fsys.close();
+    }
+  } catch (err) {
+    console.warn(`readStoredImageBytes: storage SDK read failed for ${fileKey}: ${err && err.message ? err.message : err}`);
+  }
+
+  const localPath = `${$app.dataDir()}/storage/${fileKey}`;
+  // Size pre-check BEFORE reading (bounded memory). NB: this JSVM build has
+  // no $io.readAll/$io.copy binds for blob.Reader (checked db/types.d.ts), so
+  // the SDK read above fills a Go byte slice via reader.read() and is
+  // verified by magic bytes; the disk fallback below is what carries the
+  // stat()-based pre-check.
+  try {
+    const info = $os.stat(localPath);
+    const size = info.size();
+    if (maxBytes && size > maxBytes) {
+      return { bytes: null, tooLarge: true, reason: `size ${size}B > cap (stat)` };
+    }
+  } catch (_) { /* stat unavailable / file missing — fall through to read */ }
+  try {
+    const bytes = $os.readFile(localPath);
+    if (!looksLikeImageBytes(bytes)) {
+      return { bytes: null, tooLarge: false, reason: "unrecognized image bytes on disk" };
+    }
+    if (maxBytes && bytes.length > maxBytes) {
+      return { bytes: null, tooLarge: true, reason: `size ${bytes.length}B > cap` };
+    }
+    return { bytes: bytes, tooLarge: false, reason: null };
+  } catch (err) {
+    return { bytes: null, tooLarge: false, reason: `unreadable on disk (${err && err.message ? err.message : err})` };
+  }
+}
+
+// ============================================================================
+// HISTORICAL AI BACKFILL
+//
+// A bounded, persisted sweep that re-analyzes OLD clipboard records whose ai
+// field lacks real LLM output (triage-only / embedding-only != analyzed).
+//
+// - POST /api/ai/backfill        → bounded snapshot (oldest first); snapshot
+//                                  ids persist in app_settings
+//                                  "ai_backfill_state"
+// - aiQueueDrain cron            → drains the snapshot in small slices AFTER
+//                                  the live capture queue (capture never
+//                                  starved); MAX_AI_RETRIES bounded retries
+// - GET  /api/ai/backfill        → persisted progress
+// - POST /api/ai/backfill/cancel → drops pending ids, keeps counters
+//
+// Persistence guarantee (honest): progress is ONE app_settings row per
+// drain. PocketBase may pool JS runtimes, so cron-vs-request (or parallel
+// request) writes are NOT serialized by the JSVM alone. Ordering is instead
+//
+// protected by: (1) each drain RELOADS the persisted state before saving and
+// folds only its own tick counters, (2) saveBackfillState uses a strict
+// setter that THROWS on persist failure, and (3) a cancel/restart that
+// happens mid-tick is honored — the drain never resurrects a cancelled job
+// and never clobbers a replacement snapshot. No cross-runtime transactional
+// compare-and-set is claimed beyond that.
+// ============================================================================
+
+const AI_BACKFILL_STATE_KEY = "ai_backfill_state";
+const AI_BACKFILL_DEFAULT_MAX = 500;
+const AI_BACKFILL_HARD_MAX = 2000;
+const AI_BACKFILL_SCAN_LIMIT = 5000;
+const AI_BACKFILL_BATCH = 3;      // per cron tick
+const AI_BACKFILL_MAX_BATCH = 10; // safety clamp
+
+function emptyBackfillProgress() {
+  return {
+    running: false,
+    total: 0,
+    completed: 0,
+    failed: 0,
+    skipped: 0,
+    pending: 0,
+    started_at: null,
+    updated_at: null,
+    last_error: null,
+    last_skip: null,
+    note: null,
+  };
+}
+
+function loadBackfillState() {
+  const parsed = parseJsonField(getAppSetting(AI_BACKFILL_STATE_KEY));
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  return null;
+}
+
+function saveBackfillState(state) {
+  state.updated_at = new Date().toISOString();
+  // Strict: a failed persist propagates (start returns an explicit error,
+  // drain surfaces the failure in the cron log) instead of silently losing a
+  // running job.
+  setAppSettingStrict(AI_BACKFILL_STATE_KEY, JSON.stringify(state));
+}
+
+/** Public progress view: never leaks the internal snapshot id list. */
+function backfillProgressOf(state, note) {
+  if (!state) {
+    const empty = emptyBackfillProgress();
+    if (note) empty.note = note;
+    return empty;
+  }
+  const ids = Array.isArray(state.ids) ? state.ids : [];
+  const progress = {
+    running: !!state.running,
+    total: state.total || 0,
+    completed: state.completed || 0,
+    failed: state.failed || 0,
+    skipped: state.skipped || 0,
+    pending: state.running ? ids.length : 0,
+    started_at: state.started_at || null,
+    updated_at: state.updated_at || null,
+    last_error: state.last_error || null,
+    last_skip: state.last_skip || null,
+  };
+  if (note) progress.note = note;
+  return progress;
+}
+
+/** Names of currently enabled, non-empty prompts — the "real LLM fields". */
+function enabledPromptNames(prompts) {
+  const names = [];
+  for (const entry of Object.entries(prompts || {})) {
+    const name = entry[0];
+    const cfg = entry[1];
+    if (cfg && isEnabledFlag(cfg.enabled) && typeof cfg.prompt === "string" && cfg.prompt.trim() !== "") {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+/** A record counts as analyzed when ANY enabled prompt key exists in ai. */
+function isRecordAnalyzed(record, promptNames) {
+  const ai = aiObjectOf(record.get("ai"));
+  if (!ai) return false;
+  for (let i = 0; i < promptNames.length; i++) {
+    if (ai[promptNames[i]] !== undefined && ai[promptNames[i]] !== null) return true;
+  }
+  return false;
+}
+
+/** Oldest-first records with the schema-tolerant sort fallback chain. */
+function findOldestClipboardRecords(limit, offset) {
+  const collection = $app.findCollectionByNameOrId("clipboard");
+  const from = Math.max(0, parseInt(offset, 10) || 0);
+  for (const sortField of ["+created_at", "+created", "+id"]) {
+    try {
+      return $app.findRecordsByFilter(collection.id, "", sortField, limit, from);
+    } catch (_) { /* try the next sort field */ }
+  }
+  return [];
+}
+
+/**
+ * Pause reason when the analysis pipeline cannot honestly run — without
+ * silently substituting another provider's endpoint. A "custom" (or unknown)
+ * provider with no configured base_url would otherwise fall back to
+ * openrouter's public endpoint inside getAiConfig; the backfill workflow
+ * refuses instead of sending traffic somewhere the user never pointed it.
+ * Returns null when analysis can proceed.
+ */
+function aiBackfillPauseReason() {
+  if (!isAiEnabled()) {
+    return "AI analysis is disabled (ai_enabled)";
+  }
+  const config = getAiConfig();
+  const provider = config && config.provider ? String(config.provider) : "";
+  const customBase = getAppSetting("ai_base_url") || getAppSetting("ai_endpoint");
+  const isExplicitCustom = provider === "custom" && !!customBase;
+  const presetProviders = {
+    ollama: 1, lmstudio: 1, omniroute: 1, vllm: 1, openai: 1, openrouter: 1,
+  };
+  const modelsEndpoints = (typeof endpoints !== "undefined" && endpoints) || {};
+  if (!customBase && !presetProviders[provider] && !modelsEndpoints[provider]) {
+    return `provider '${provider}' has no configured base_url — refusing to silently fall back to another provider's endpoint`;
+  }
+  const apiKey = resolveAiApiKey();
+  const endpoint = config && config.endpoint ? String(config.endpoint) : "";
+  const isLocal = endpoint.indexOf("127.0.0.1") !== -1 || endpoint.indexOf("localhost") !== -1;
+  // An explicitly configured custom base_url is user-owned infrastructure: a
+  // keyless LAN/homelab gateway must NOT pause the backfill. Key enforcement
+  // applies to the preset default endpoints (public gateways).
+  if (isExplicitCustom) {
+    return null;
+  }
+  if (!apiKey && !isLocal) {
+    return "no API key configured for the active provider";
+  }
+  return null;
+}
+
+/**
+ * Start a bounded backfill: scan OLDEST FIRST for records lacking real LLM
+ * fields, snapshot at most [maxItems] ids, and persist running progress. Safe
+ * to call when one is already running (returns the current progress).
+ */
+function startAiBackfill(maxItems) {
+  let cap = parseInt(maxItems, 10);
+  if (isNaN(cap) || cap < 1) cap = AI_BACKFILL_DEFAULT_MAX;
+  if (cap > AI_BACKFILL_HARD_MAX) cap = AI_BACKFILL_HARD_MAX;
+
+  const promptNames = enabledPromptNames(getAiPrompts());
+  if (!promptNames.length) {
+    return backfillProgressOf(loadBackfillState(), "no enabled AI prompts configured — nothing to backfill");
+  }
+
+  const existing = loadBackfillState();
+  if (existing && existing.running) {
+    return backfillProgressOf(existing, "backfill already running (cancel it first)");
+  }
+
+  // Keep a persistent scan cursor. A user may have more than the 5,000-record
+  // bounded window; when this window has no unanalyzed items, advance it rather
+  // than repeatedly claiming the entire history is complete.
+  const scanOffset = Math.max(0, parseInt(existing && existing.scan_offset, 10) || 0);
+  const scanned = findOldestClipboardRecords(AI_BACKFILL_SCAN_LIMIT, scanOffset);
+  const ids = [];
+  for (const record of scanned) {
+    if (ids.length >= cap) break;
+    if (!isRecordAnalyzed(record, promptNames)) ids.push(record.id);
+  }
+
+  const nowIso = new Date().toISOString();
+  const state = {
+    running: ids.length > 0,
+    total: ids.length,
+    completed: 0,
+    failed: 0,
+    skipped: 0,
+    started_at: nowIso,
+    updated_at: nowIso,
+    last_error: null,
+    last_skip: null,
+    scan_offset: scanOffset,
+    ids: ids.map((id) => ({ id: id, retries: 0 })),
+  };
+  try {
+    saveBackfillState(state);
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    logServerEvent("error", "backfill", `snapshot persist failed: ${message}`, "");
+    // Nothing was persisted, so the previous run's identity/cancel state is
+    // untouched; surface the failure explicitly instead of reporting "started".
+    const failed = emptyBackfillProgress();
+    failed.error = `backfill state persist failed: ${message}`;
+    return failed;
+  }
+  logServerEvent(
+    "info",
+    "backfill",
+    `snapshot started: ${ids.length} unanalyzed record(s) (scan window ${scanned.length})`,
+    ""
+  );
+  if (!ids.length) {
+    const nextOffset = scanOffset + scanned.length;
+    if (scanned.length >= AI_BACKFILL_SCAN_LIMIT) {
+      state.scan_offset = nextOffset;
+      try {
+        saveBackfillState(state);
+      } catch (err) {
+        return backfillProgressOf(state, `scan cursor save failed: ${err.message || err}`);
+      }
+      const note = `no unanalyzed clips in this ${AI_BACKFILL_SCAN_LIMIT}-record window; next run continues at record ${nextOffset + 1}`;
+      logServerEvent("info", "backfill", note, "");
+      return backfillProgressOf(state, note);
+    }
+    return backfillProgressOf(state, "nothing left to backfill (scanned the end of history)");
+  }
+  return backfillProgressOf(state, "started");
+}
+
+/** Drain the persisted backfill snapshot in a bounded slice. Cron-driven. */
+function drainAiBackfill(maxItems) {
+  const state = loadBackfillState();
+  if (!state || !state.running) return;
+
+  const pauseReason = aiBackfillPauseReason();
+  if (pauseReason) {
+    if (state.last_error !== `paused: ${pauseReason}`) {
+      state.last_error = `paused: ${pauseReason}`;
+      saveBackfillState(state);
+      logServerEvent("warn", "backfill", `backfill paused: ${pauseReason}`, "");
+    }
+    return;
+  }
+
+  const promptNames = enabledPromptNames(getAiPrompts());
+  if (!promptNames.length) {
+    state.running = false;
+    delete state.ids;
+    saveBackfillState(state);
+    logServerEvent("warn", "backfill", "backfill stopped: no enabled AI prompts", "");
+    return;
+  }
+
+  if (!Array.isArray(state.ids) || !state.ids.length) {
+    state.running = false;
+    delete state.ids;
+    saveBackfillState(state);
+    logServerEvent(
+      "info",
+      "backfill",
+      `backfill finished: ${state.completed || 0} completed, ${state.failed || 0} failed, ${state.skipped || 0} skipped`,
+      ""
+    );
+    return;
+  }
+
+  // FROZEN batch: entries are removed from the pending list at entry and the
+  // (bounded) retries are re-appended only AFTER the whole batch ran, so a
+  // failing id is processed at most once per tick — never retried three
+  // times against itself inside one drain.
+  const batchLen = Math.max(1, Math.min(maxItems || AI_BACKFILL_BATCH, AI_BACKFILL_MAX_BATCH));
+  const batch = state.ids.slice(0, batchLen);
+  state.ids = state.ids.slice(batch.length);
+
+  let tickCompleted = 0;
+  let tickFailed = 0;
+  let tickSkipped = 0;
+  const retryItems = [];
+  let lastError = null;
+  let lastSkip = null;
+
+  for (const item of batch) {
+    const recordId = typeof item === "string" ? item : item && item.id;
+    const retries = typeof item === "object" && item ? item.retries || 0 : 0;
+    if (!recordId) {
+      tickSkipped++;
+      continue;
+    }
+
+    let record = null;
+    try {
+      record = $app.findRecordById("clipboard", recordId);
+    } catch (_) {
+      tickFailed++;
+      lastError = `record ${recordId} no longer exists`;
+      logServerEvent("warn", "backfill", `record ${recordId} deleted during backfill`, "");
+      continue;
+    }
+
+    // Re-check at drain time: normal capture may have analyzed this record
+    // between snapshot and here — never overwrite a completed analysis with
+    // a backfill pass.
+    if (isRecordAnalyzed(record, promptNames)) {
+      tickCompleted++;
+      logServerEvent("info", "backfill", `record ${recordId} already analyzed outside backfill`, "");
+      continue;
+    }
+
+    try {
+      const outcome = triggerAiAnalysis(record);
+      if (typeof outcome === "string") {
+        tickSkipped++;
+        lastSkip = outcome;
+        logServerEvent("info", "backfill", `skipped ${recordId}: ${outcome}`, "");
+      } else if (outcome === true) {
+        tickCompleted++;
+      } else if (retries + 1 < MAX_AI_RETRIES) {
+        // Bounded retry, spaced to a LATER tick: appended after the current
+        // batch (and behind untouched pending), never reprocessed same tick.
+        retryItems.push({ id: recordId, retries: retries + 1 });
+      } else {
+        tickFailed++;
+        lastError = `record ${recordId} failed after ${MAX_AI_RETRIES} attempts`;
+        logServerEvent("error", "backfill", `record ${recordId} failed after ${MAX_AI_RETRIES} attempts`, lastSkip || "");
+      }
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (retries + 1 < MAX_AI_RETRIES) {
+        retryItems.push({ id: recordId, retries: retries + 1 });
+      } else {
+        tickFailed++;
+        lastError = `record ${recordId} threw: ${message}`;
+        logServerEvent("error", "backfill", `record ${recordId} threw: ${message}`, "");
+      }
+    }
+  }
+
+  // Reload BEFORE saving: a cancel/restart HTTP call may have mutated the
+  // persisted state while this tick was busy on network round-trips — never
+  // resurrect a cancelled job or clobber a replacement snapshot.
+  const persisted = loadBackfillState();
+  if (persisted && persisted.started_at === state.started_at && persisted.running) {
+    state.completed = (state.completed || 0) + tickCompleted;
+    state.failed = (state.failed || 0) + tickFailed;
+    state.skipped = (state.skipped || 0) + tickSkipped;
+    if (lastError) state.last_error = lastError;
+    if (lastSkip) state.last_skip = lastSkip;
+    state.ids = (Array.isArray(state.ids) ? state.ids : []).concat(retryItems);
+    if (!state.ids.length) {
+      state.running = false;
+      delete state.ids;
+      logServerEvent(
+        "info",
+        "backfill",
+        `backfill finished: ${state.completed || 0} completed, ${state.failed || 0} failed, ${state.skipped || 0} skipped`,
+        ""
+      );
+    }
+    saveBackfillState(state);
+  } else {
+    if (
+      persisted &&
+      persisted.started_at === state.started_at &&
+      persisted.running === false
+    ) {
+      // Same run was cancelled mid-tick: fold in this tick's counters, keep
+      // running=false, and drop leftover/retry ids (user asked to cancel).
+      persisted.completed = (persisted.completed || 0) + tickCompleted;
+      persisted.failed = (persisted.failed || 0) + tickFailed;
+      persisted.skipped = (persisted.skipped || 0) + tickSkipped;
+      if (lastError) persisted.last_error = `cancelled during drain — ${lastError}`;
+      saveBackfillState(persisted);
+    }
+    logServerEvent("warn", "backfill", "drain stopped early: backfill state changed during tick (cancel/restart)", "");
+  }
+}
+
+/** Cancel pending backfill; completed/failed/skipped counters are preserved. */
+function cancelAiBackfill() {
+  const state = loadBackfillState();
+  if (!state) {
+    return backfillProgressOf(null, "no backfill state (nothing to cancel)");
+  }
+  if (!state.running) {
+    return backfillProgressOf(state, "backfill is not running");
+  }
+  state.running = false;
+  delete state.ids;
+  saveBackfillState(state);
+  logServerEvent(
+    "info",
+    "backfill",
+    `cancelled: ${state.completed || 0} completed, ${state.failed || 0} failed, ${state.skipped || 0} skipped before cancel`,
+    ""
+  );
+  return backfillProgressOf(state, "cancelled");
+}
+
+function getAiBackfillProgress() {
+  const state = loadBackfillState();
+  if (!state) {
+    return backfillProgressOf(null, "not started");
+  }
+  return backfillProgressOf(state);
+}
+
 
 /**
  * Get all configured AI prompts
@@ -293,18 +914,26 @@ function getAiConfig() {
     }
   }
 
-  if (!endpoint && typeof endpoints !== 'undefined' && endpoints[provider]) {
-    endpoint = endpoints[provider];
-  } else if (provider === "ollama") {
-    endpoint = "http://127.0.0.1:11434/v1/chat/completions";
-  } else if (provider === "lmstudio") {
-    endpoint = "http://127.0.0.1:1234/v1/chat/completions";
-  } else if (provider === "omniroute") {
-    endpoint = "http://127.0.0.1:20128/v1/chat/completions";
-  } else if (provider === "openai") {
-    endpoint = "https://api.openai.com/v1/chat/completions";
-  } else {
-    endpoint = "https://openrouter.ai/api/v1/chat/completions";
+  // Preset fallbacks apply ONLY when no endpoint was computed above (i.e. no
+  // custom ai_base_url). Previously this chain was `if (!endpoint && ...)/else
+  // if/.../else`, and the final `else` fires even when `endpoint` was already
+  // resolved — for provider "custom" (absent from the chain) it overwrote the
+  // valid custom endpoint with openrouter's, sending homelab traffic to
+  // openrouter.ai and 401ing forever ("Missing Authentication header").
+  if (!endpoint) {
+    if (typeof endpoints !== 'undefined' && endpoints[provider]) {
+      endpoint = endpoints[provider];
+    } else if (provider === "ollama") {
+      endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+    } else if (provider === "lmstudio") {
+      endpoint = "http://127.0.0.1:1234/v1/chat/completions";
+    } else if (provider === "omniroute") {
+      endpoint = "http://127.0.0.1:20128/v1/chat/completions";
+    } else if (provider === "openai") {
+      endpoint = "https://api.openai.com/v1/chat/completions";
+    } else {
+      endpoint = "https://openrouter.ai/api/v1/chat/completions";
+    }
   }
 
   return {
@@ -484,7 +1113,7 @@ function parseLenientJson(str) {
 function triggerAiAnalysis(record, fileDataBuffer = null) {
   if (!isAiEnabled()) {
     console.log("AI is disabled, skipping analysis");
-    return;
+    return "skip:AI analysis is disabled (ai_enabled)";
   }
 
   console.log(`🤖 Triggering AI analysis for record:`, record.id);
@@ -503,7 +1132,7 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
   
   if (!unifiedPrompt) {
     console.log("No enabled prompts, skipping analysis");
-    return;
+    return "skip:no enabled AI prompts configured";
   }
 
   // Check content type first
@@ -522,67 +1151,81 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
       "analysis skipped: AI config unavailable",
       "check ai_enabled / ai_base_url / provider settings"
     );
-    return;
+    return "skip:AI config unavailable (check ai_enabled / ai_base_url / provider settings)";
   }
   
   let contentForAI = "";
   let imageBase64 = null;
   let imageFilename = null;
 
+  let imageFormat = "png";
+  // Vision is opt-in: pixels are only sent when ai_vision_enabled is on AND
+  // an explicit ai_vision_model is configured. The vision request reuses the
+  // EFFECTIVE configured endpoint/key/headers of the active provider — only
+  // the model name changes. Without vision, image records fall back to any
+  // stored OCR/text content, or are skipped with a useful reason.
+  const vision = visionSettings();
   if (hasFile) {
     imageFilename = Array.isArray(fileField) ? fileField[0] : fileField;
-    
-    // Use file data directly if provided (from upload), otherwise read from disk
-    let fileData = null;
-    if (fileDataBuffer) {
-      fileData = fileDataBuffer;
-      console.log(`📸 Using file data from upload: ${fileData.length} bytes`);
+    const ocrText = typeof clipboardText === "string" ? clipboardText.trim() : "";
+
+    if (!vision.enabled || !vision.model) {
+      if (!ocrText) {
+        return "skip:vision not enabled (ai_vision_enabled / ai_vision_model) and no OCR/text fallback for image record";
+      }
+      contentForAI = clipForAi(ocrText);
     } else {
-      // Read from disk (after record is saved)
-      const collectionId = record.collection().id;
-      const recordId = record.id;
-      // Try multiple possible paths
-      const possiblePaths = [
-        `pb_data/storage/${collectionId}/${recordId}/${imageFilename}`,
-        `storage/${collectionId}/${recordId}/${imageFilename}`,
-      ];
-      
-      for (const filePath of possiblePaths) {
-        console.log(`📸 Trying to read image file: ${filePath}`);
-        try {
-          fileData = $os.readFile(filePath);
-          console.log(`✅ Read ${fileData.length} bytes from: ${filePath}`);
-          break;
-        } catch (err) {
-          // Try next path
-          continue;
+      const mime = imageMimeFromFilename(imageFilename);
+      if (!mime) {
+        if (ocrText) {
+          console.warn(`Unsupported image type "${imageFilename}"; falling back to stored OCR/text`);
+          contentForAI = clipForAi(ocrText);
+        } else {
+          return `skip:unsupported image type "${imageFilename}" (supported: png, jpeg, webp, gif)`;
+        }
+      } else {
+        let fileData = fileDataBuffer;
+        if (fileData && fileData.length > MAX_VISION_FILE_BYTES) {
+          return `skip:image exceeds the ${Math.floor(MAX_VISION_FILE_BYTES / (1024 * 1024))}MB vision cap (upload buffer)`;
+        }
+        let readFailure = null;
+        if (fileData) {
+          console.log(`📸 Using file data from upload: ${fileData.length} bytes`);
+        } else {
+          const stored = readStoredImageBytes(record, imageFilename, MAX_VISION_FILE_BYTES);
+          if (stored.tooLarge) {
+            return `skip:image exceeds the ${Math.floor(MAX_VISION_FILE_BYTES / (1024 * 1024))}MB vision cap (${imageFilename})`;
+          }
+          if (stored.bytes) {
+            fileData = stored.bytes;
+            console.log(`✅ Read ${fileData.length} image bytes for ${imageFilename} (${record.id})`);
+          } else {
+            readFailure = stored.reason || "unreadable";
+          }
+        }
+        if (fileData) {
+          imageBase64 = encodeBase64(fileData);
+          imageFormat = mime.substring(mime.indexOf("/") + 1) || "png";
+          contentForAI = "[IMAGE - analyze the attached image]";
+          console.log(`📤 Image encoded (${imageFormat}), base64 length: ${imageBase64.length}`);
+        } else if (ocrText) {
+          console.warn(`Image unreadable (${readFailure}); falling back to stored OCR/text for ${record.id}`);
+          contentForAI = clipForAi(ocrText);
+        } else {
+          return `skip:image unreadable (${readFailure}) and no OCR/text fallback (record ${record.id})`;
         }
       }
-      
-      if (!fileData) {
-        console.error(`❌ Failed to read image file from all paths`);
-        console.error(`   Collection ID: ${collectionId}`);
-        console.error(`   Record ID: ${recordId}`);
-        console.error(`   Filename: ${imageFilename}`);
-        return;
-      }
     }
-    
-    imageBase64 = encodeBase64(fileData);
-    contentForAI = "[IMAGE - analyze the attached image]";
-    console.log(`📤 Image encoded, base64 length: ${imageBase64.length}`);
+
   } else if (clipboardText) {
-    // Truncate very long content to avoid token limits (keep ~8000 chars)
-    const MAX_CONTENT_LENGTH = 8000;
-    if (clipboardText.length > MAX_CONTENT_LENGTH) {
-      contentForAI = clipboardText.substring(0, MAX_CONTENT_LENGTH) + "\n\n[CONTENT TRUNCATED - original was " + clipboardText.length + " chars]";
-      console.log(`Content truncated from ${clipboardText.length} to ${MAX_CONTENT_LENGTH} chars`);
-    } else {
-      contentForAI = clipboardText;
+    // Truncate very long content to keep the payload bounded.
+    contentForAI = clipForAi(clipboardText);
+    if (contentForAI.length !== clipboardText.length) {
+      console.log(`Content truncated from ${clipboardText.length} chars`);
     }
   } else {
     console.log("No content to analyze");
-    return;
+    return "skip:no analyzable content found for record";
   }
 
   // Category-specific overrides
@@ -603,7 +1246,13 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
   let activeModel = config.model;
   let categoryPromptOverride = null;
 
-  if (isImage) {
+  // An explicitly configured vision model takes precedence for actual image
+  // payloads; endpoint/key/headers stay whatever the active provider resolves
+  // to (no silent endpoint or provider substitution).
+  if (isImage && vision.enabled && vision.model) {
+    activeModel = vision.model;
+    categoryPromptOverride = getAppSetting("ai_image_prompt");
+  } else if (isImage) {
     activeModel = getAppSetting("ai_image_model") || activeModel;
     categoryPromptOverride = getAppSetting("ai_image_prompt");
   } else if (isCode) {
@@ -617,12 +1266,17 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
     categoryPromptOverride = getAppSetting("ai_text_prompt") || getAppSetting("ai_system_prompt");
   }
 
-  // API Key & Headers
-  let apiKey = getAppSetting("ai_api_key") || getAppSetting("openrouter_api_key") || $os.getenv("OPENROUTER_API_KEY") || $os.getenv("AI_API_KEY");
+  // API Key & Headers (shared chain — see resolveAiApiKey)
+  let apiKey = resolveAiApiKey();
   if (typeof apiKey === "string") apiKey = apiKey.trim();
-  const isLocalEndpoint = config.endpoint.includes("127.0.0.1") || config.endpoint.includes("localhost");
+  const explicitCustomBase = config && config.provider === "custom" &&
+    (getAppSetting("ai_base_url") || getAppSetting("ai_endpoint"));
+  const isLocalEndpoint = config && (
+    config.endpoint.includes("127.0.0.1") ||
+    config.endpoint.includes("localhost")
+  );
 
-  if (!apiKey && !isLocalEndpoint && config.provider !== "ollama" && config.provider !== "lmstudio") {
+  if (!apiKey && !isLocalEndpoint && !explicitCustomBase && config.provider !== "ollama" && config.provider !== "lmstudio") {
     console.error("ERROR: AI API Key not configured for cloud provider");
     logServerEvent(
       "warn",
@@ -659,13 +1313,19 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
       stream: false,
       format: "json"
     };
+    // Ollama-native generate only accepts images via the `images` array —
+    // include it whenever pixels are actually being sent. Never issue a
+    // silent no-image vision call.
+    if (imageBase64) {
+      requestBody.images = [imageBase64];
+    }
   } else {
     let userContent;
     if (imageBase64) {
       const imagePrompt = supportsSystemMessage
         ? unifiedPrompt + "[IMAGE]"
         : systemInstruction + "\n\n" + unifiedPrompt + "[IMAGE]";
-      const imageFormat = imageFilename && (imageFilename.toLowerCase().endsWith(".jpg") || imageFilename.toLowerCase().endsWith(".jpeg")) ? "jpeg" : "png";
+      // imageFormat is derived from the stored filename's MIME at read time.
       userContent = [
         { type: "text", text: imagePrompt },
         { type: "image_url", image_url: { url: `data:image/${imageFormat};base64,${imageBase64}` } }
@@ -695,7 +1355,7 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
   // primary model no longer means the analysis is simply lost.
   const modelsToTry = [activeModel];
   const fallbackModel = String(getAppSetting("ai_fallback_model") || "").trim();
-  if (fallbackModel && fallbackModel !== activeModel) {
+  if (!imageBase64 && fallbackModel && fallbackModel !== activeModel) {
     modelsToTry.push(fallbackModel);
   }
 
@@ -748,9 +1408,16 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
           const result = parseAiResponse(aiResponse);
 
           if (result) {
-            // Store in single 'ai' field
-            record.set("ai", result);
-            $app.save(record);
+            // Merge into a FRESHLY loaded persisted record before saving: the
+            // in-memory snapshot may be stale (triage / embedding writers can
+            // update the record between load and here), and a blind
+            // record.set("ai", result) erases unrelated ai metadata such as
+            // _embedding.
+            const freshRecord = $app.findRecordById(record.collection().id, record.id);
+            const existingAi = aiObjectOf(freshRecord.get("ai"));
+            const mergedAi = Object.assign({}, existingAi || {}, result);
+            freshRecord.set("ai", mergedAi);
+            $app.save(freshRecord);
 
             console.log(`✅ AI analysis saved for record:`, record.id);
             console.log(`   Model:`, modelToUse, isFallback ? "(fallback)" : "");
@@ -914,6 +1581,31 @@ function setAppSetting(key, value) {
 }
 
 /**
+ * Strict app_settings write: unlike setAppSetting, persistence failures
+ * PROPAGATE to the caller. Backfill state must never be reported as
+ * "started" when the progress row failed to persist — the state row IS the
+ * backfill job.
+ */
+function setAppSettingStrict(key, value) {
+  let record = null;
+  try {
+    record = $app.findFirstRecordByFilter("app_settings", `key = "${key}"`);
+  } catch (_) {
+    record = null;
+  }
+  if (record) {
+    record.set("value", value);
+    $app.save(record); // save errors propagate
+  } else {
+    const collection = $app.findCollectionByNameOrId("app_settings");
+    record = new Record(collection);
+    record.set("key", key);
+    record.set("value", value);
+    $app.save(record);
+  }
+}
+
+/**
  * Drain up to [maxItems] clipboard ids from the ai_queue and run AI analysis
  * on each. Called from the aiQueueDrain cron — never from the request path.
  */
@@ -921,8 +1613,7 @@ function drainAiQueue(maxItems) {
   if (!isAiEnabled()) return;
 
   // Cheap pre-check: skip if cloud provider has no key configured
-  let apiKey = getAppSetting("ai_api_key") || getAppSetting("openrouter_api_key") || $os.getenv("OPENROUTER_API_KEY") || $os.getenv("AI_API_KEY");
-  if (typeof apiKey === "string") apiKey = apiKey.trim();
+  let apiKey = resolveAiApiKey();
   if (!apiKey) {
     let provider = getAppSetting("ai_provider");
     provider = provider ? String(provider).trim().toLowerCase() : "";
@@ -930,7 +1621,9 @@ function drainAiQueue(maxItems) {
     const config = getAiConfig();
     const endpoint = config ? String(config.endpoint || "") : "";
     const isLocalEndpoint = endpoint.indexOf("127.0.0.1") !== -1 || endpoint.indexOf("localhost") !== -1;
-    if (!isLocal && !isLocalEndpoint) {
+    const customBase = getAppSetting("ai_base_url") || getAppSetting("ai_endpoint");
+    const isExplicitCustom = provider === "custom" && !!customBase;
+    if (!isLocal && !isLocalEndpoint && !isExplicitCustom) {
       return;
     }
   }
@@ -961,8 +1654,15 @@ function drainAiQueue(maxItems) {
       continue;
     }
     try {
-      const ok = triggerAiAnalysis(record);
-      if (!ok) {
+      const outcome = triggerAiAnalysis(record);
+      if (typeof outcome === "string") {
+        // Explicit skip (AI disabled / no prompts / unsuitable payload).
+        // Retrying can never succeed — drop immediately instead of burning
+        // queue retries on a permanently-unanalyzable item.
+        console.warn(`drainAiQueue: record ${recordId} skipped (${outcome})`);
+        continue;
+      }
+      if (!outcome) {
         if (retries + 1 < MAX_AI_RETRIES) {
           failures.push({ id: recordId, retries: retries + 1 });
         } else {
@@ -1105,12 +1805,18 @@ function executeCustomPrompt(record, promptName, promptText) {
   const clipboardText = record.get("text") || "";
   
   const headers = { "Content-Type": "application/json" };
-  const apiKey = $os.getenv("OPENROUTER_API_KEY");
-  if (!apiKey) {
-    console.error("ERROR: OPENROUTER_API_KEY not set");
+  // Use the configured credential chain (app_settings → env), the same one the
+  // analysis path uses. Hardcoding OPENROUTER_API_KEY sent no usable credential
+  // for any other provider and failed every manual prompt on a custom endpoint.
+  const apiKey = resolveAiApiKey();
+  if (typeof apiKey === "string" && apiKey.length > 0) {
+    headers["Authorization"] = `Bearer ${apiKey}`;
+  } else if (config.provider === "openai" || config.provider === "openrouter") {
+    console.error(`ERROR: no AI API key configured for provider ${config.provider}`);
     return null;
   }
-  headers["Authorization"] = `Bearer ${apiKey}`;
+  // Local/self-hosted endpoints (custom, ollama, lmstudio, vllm, omniroute)
+  // legitimately need no key; a missing key must not block them.
 
   const fullPrompt = `${promptText}
 
@@ -1138,9 +1844,10 @@ Content to analyze:
       const result = parseAiResponse(aiResponse);
       
       if (result) {
-        // Merge with existing 'ai' field
-        const existingAi = record.get("ai") || {};
-        const updatedAi = { ...existingAi, ...result };
+        // Merge with the persisted 'ai' field (byte-view safe — spreading a
+        // raw byte array from record.get() would corrupt the stored JSON).
+        const existingAi = aiObjectOf(record.get("ai")) || {};
+        const updatedAi = Object.assign({}, existingAi, result);
         record.set("ai", updatedAi);
         $app.save(record);
         
@@ -1295,10 +2002,22 @@ function stringifyCanonical(obj) {
  * only write back when the round-trip actually changes the stored JSON.
  * Idempotent and cheap: on a healthy DB it saves nothing.
  */
-function repairCopiedAtCorruption() {
+function repairCopiedAtCorruption(limit) {
   try {
     const collection = $app.findCollectionByNameOrId('clipboard');
-    const raw = $app.findRecordsByFilter(collection.id, '', '+created_at', 0, 0);
+    // Bound the scan: an unbounded full-table walk every minute (the previous
+    // wiring) competes with clipboard writes on the single-threaded JSVM.
+    // Newest records are the ones that matter for the timeline; the caller
+    // runs this hourly with an explicit cap.
+    const maxScan =
+      Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 2000;
+    const raw = $app.findRecordsByFilter(
+      collection.id,
+      '',
+      '-created_at',
+      maxScan,
+      0
+    );
     let repaired = 0;
     for (const record of raw) {
       const copiedAt = record.get('copied_at');
@@ -1414,5 +2133,11 @@ module.exports = {
   generateEmbedding,
   enqueueAiAnalysis,
   drainAiQueue,
-  setAppSetting
+  setAppSetting,
+  parseJsonField,
+  aiObjectOf,
+  startAiBackfill,
+  drainAiBackfill,
+  cancelAiBackfill,
+  getAiBackfillProgress
 };

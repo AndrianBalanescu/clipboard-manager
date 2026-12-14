@@ -55,8 +55,10 @@ and in the Settings window sidebar.
 | Embedding calls (semantic search + Ollama native) | real |
 | Clipboard image upload, file download, OCR image fetch | real |
 
-Every raw `http` call in `lib/` goes through `trackRequest`/`trackTask` — there
-are no untracked exchanges left.
+Every raw `http` call in `lib/` goes through `trackRequest`/`trackTask`. One
+deliberate exception: the PocketBase self-heal probe (`_probeHealth` in
+`main.dart`) uses a raw `dart:io HttpClient` and is **not** tracked, so a dead
+backend does not spam the Network tab every 45 s with a known-bad request.
 
 **Soft** exchanges are expected to fail when the target simply isn't running:
 they appear in the Network tab (grey `probe` chip) but never increment the
@@ -180,3 +182,34 @@ Two root causes behind "settings don't save / provider keeps reverting":
 - `app_settings` writes self-heal duplicates (dedupe on write, `-created` sort
   so the newest row wins) — old databases missing the unique index are covered.
 
+
+## Capture health, watchdog & notifications (added 2026-12-10)
+
+Clipboard capture used to stop silently: a single `await` that never returned
+(a pasteboard read or a PocketBase save on a wedged server) left the
+`_isProcessingClipboard` flag stuck forever while the UI looked healthy.
+
+- **Watchdog.** `ClipboardService` beats `_passLastActivityAt` at every await
+  boundary. A separate 5 s timer releases the pass after **45 s without
+  progress** (not 45 s of total duration, so a slow-but-working pass is never
+  killed) and bumps `_passGeneration`. The threshold must stay strictly above
+  the 30 s outer save timeout: a slow-but-working save is one await and would
+  otherwise be released mid-flight. Every state commit is guarded by that
+  generation, so an orphaned pass cannot clobber newer state.
+- **Hard timeouts** on every call in a pass: pasteboard channel 2 s, reader and
+  image read 5 s, dedupe/fetch 10 s, POST 12 s, outer save 30 s (must exceed
+  the callee's 12 s + 8 s budget, otherwise a retry appends a second
+  `copied_at` for one copy).
+- **Visibility.** Failures log on the first and every 30th consecutive
+  occurrence, surface as a native macOS banner (`clipboard_app/notifications`,
+  with a `UNUserNotificationCenterDelegate` so banners show while the dock is
+  frontmost), a red `CAPTURE DOWN · N` pill in the dock header, and the
+  `Capture` / `Last clip` cards in Diagnostics → Stats.
+- **Copies are counted server-side.** The client no longer skips "same as the
+  most recent item"; the hook dedupes exact text and calls `appendCopiedAt()`,
+  so re-copying the same value grows `copied_at` and the statistics.
+- **`statusBreakdown`** buckets non-HTTP `trackTask` entries (no status code,
+  no error) under `task` instead of force-unwrapping `statusCode`, which used to
+  crash the Diagnostics dialog while Stats was building.
+- **Server repair scan** (`repairCopiedAtCorruption`) moved off the per-minute
+  capture tick to an hourly, 2000-record-bounded cron.

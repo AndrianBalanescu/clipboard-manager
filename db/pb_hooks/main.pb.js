@@ -18,11 +18,24 @@ cronAdd("aiQueueDrain", "* * * * *", () => {
   try {
     const utils = require(`${__hooks}/utils.js`)
     utils.drainAiQueue(3)
+    // Historical backfill runs in its own bounded slice AFTER the capture
+    // queue, so live capture is never starved by analysis of old records.
+    utils.drainAiBackfill(3)
     utils.pruneOldRecords()
-    // Self-heal any copied_at char-code corruption (idempotent, cheap when clean)
-    utils.repairCopiedAtCorruption()
   } catch (err) {
     console.error("aiQueueDrain failed:", err.message || err)
+  }
+})
+
+// Copied-at corruption repair scans the collection, so it must NOT share the
+// per-minute capture tick: the JSVM is single-threaded, and a full scan there
+// delays clipboard writes (the exact "capture feels stuck" symptom). Hourly,
+// bounded to the newest records.
+cronAdd("copiedAtRepair", "7 * * * *", () => {
+  try {
+    require(`${__hooks}/utils.js`).repairCopiedAtCorruption(2000)
+  } catch (err) {
+    console.error("copiedAtRepair failed:", err.message || err)
   }
 })
 
@@ -31,11 +44,8 @@ cronAdd("aiQueueDrain", "* * * * *", () => {
 
 
 onRecordUpdateRequest((e) => {
-  // e.app
-  // e.collection
-  // e.record
-  // and all RequestEvent fields...
-  console.log("On Record Update Request for collection", e.collection , "and record", e.record , e);
+  // Log only the collection: dumping the record printed user data.
+  console.log("On Record Update Request for collection", e.collection ? e.collection.name : "?");
   e.next()
 }, "agents", "users")
 
@@ -45,10 +55,7 @@ routerAdd("GET", "/hello/{name}", (e) => {
   return e.json(200, { message: "Hello " + name });
 });
 
-routerAdd("GET", "/test2", (e) => {
-  let allCollections = $app.findAllCollections();
-  return e.json(200, allCollections);
-});
+// [REMOVED] unauthenticated GET /test2 that returned every collection schema.
 
 // // let collection = $app.findCollectionByNameOrId("example")
 // routerAdd("GET", "/test/{zipcode}", (e) => {
@@ -111,6 +118,16 @@ routerAdd("POST", "/api/clipboard", (e) => {
     record.set("updated_at", nowIso);
   }
 
+  // Apply the workspace group and imported tag ids the client sent. They were
+  // bound into the DynamicModel below but never written, so workspace isolation
+  // (NP6) and import tags silently did nothing.
+  function applyRelations(record, data) {
+    if (data.group) record.set("group", data.group);
+    if (Array.isArray(data.tags_relation) && data.tags_relation.length > 0) {
+      record.set("tags_relation", data.tags_relation);
+    }
+  }
+
   // --- Handle JSON/Text Content ---
   if (contentType.startsWith("application/json")) {
     const data = new DynamicModel({ content: "", source_app: "", group: "", tags_relation: [] });
@@ -161,6 +178,7 @@ routerAdd("POST", "/api/clipboard", (e) => {
       if (existing) {
         // --- UPDATE EXISTING RECORD ---
         appendCopiedAt(existing);
+        applyRelations(existing, data);
         $app.save(existing);
 
         // --- Enqueue background AI analysis ---
@@ -187,6 +205,7 @@ routerAdd("POST", "/api/clipboard", (e) => {
           newRecord.set("user", e.auth.id);
         }
         
+        applyRelations(newRecord, data);
         $app.save(newRecord);
 
         // --- Enqueue background AI analysis ---
@@ -236,7 +255,8 @@ routerAdd("POST", "/api/clipboard", (e) => {
       if (existing) {
           // --- UPDATE EXISTING RECORD ---
           appendCopiedAt(existing);
-          $app.save(existing);
+          applyRelations(existing, data);
+        $app.save(existing);
 
         // --- Enqueue background AI analysis ---
         utils.enqueueAiAnalysis(existing.id);
@@ -260,6 +280,7 @@ routerAdd("POST", "/api/clipboard", (e) => {
           newRecord.set("user", e.auth.id);
         }
         
+        applyRelations(newRecord, data);
         $app.save(newRecord);
 
         // --- Enqueue background AI analysis ---
@@ -314,8 +335,8 @@ routerAdd("GET", "/api/clipboard", (e) => {
   });
 });
 
-// GET /api/clipboard/:id - Get specific clipboard item
-routerAdd("GET", "/api/clipboard/:id", (e) => {
+// GET /api/clipboard/{id} - Get specific clipboard item
+routerAdd("GET", "/api/clipboard/{id}", (e) => {
   const collection = $app.findCollectionByNameOrId("clipboard");
   const id = e.request.pathValue("id");
 
@@ -324,7 +345,7 @@ routerAdd("GET", "/api/clipboard/:id", (e) => {
   }
 
   try {
-    const record = $app.dao().findRecordById(collection.id, id);
+    const record = $app.findRecordById(collection.id, id);
 
     if (!e.auth.collection().name.includes("superusers") && record.get("user") !== e.auth.id) {
       return e.json(403, { error: "Access denied" });
@@ -349,8 +370,8 @@ routerAdd("GET", "/api/clipboard/:id", (e) => {
   }
 });
 
-// DELETE /api/clipboard/:id - Delete clipboard item
-routerAdd("DELETE", "/api/clipboard/:id", (e) => {
+// DELETE /api/clipboard/{id} - Delete clipboard item
+routerAdd("DELETE", "/api/clipboard/{id}", (e) => {
   const collection = $app.findCollectionByNameOrId("clipboard");
   const id = e.request.pathValue("id");
 
@@ -359,21 +380,90 @@ routerAdd("DELETE", "/api/clipboard/:id", (e) => {
   }
 
   try {
-    const record = $app.dao().findRecordById(collection.id, id);
+    const record = $app.findRecordById(collection.id, id);
 
     if (!e.auth.collection().name.includes("superusers") && record.get("user") !== e.auth.id) {
       return e.json(403, { error: "Access denied" });
     }
 
-    $app.dao().deleteRecord(record);
+    $app.delete(record);
     return e.json(200, { status: "deleted", id: id });
   } catch (err) {
     return e.json(404, { error: "Clipboard item not found", details: err.toString() });
   }
 });
 
-// POST /api/clipboard/:id/trigger-custom-prompt - Trigger custom prompt for a clipboard item
-routerAdd("POST", "/api/clipboard/:id/trigger-custom-prompt", (e) => {
+// ─────────────────────────────────────────────────────────────────────────
+// Historical AI backfill API.
+//
+// POST   /api/ai/backfill        start a bounded snapshot of old clipboard
+//                                records lacking real LLM fields
+//                                (triage-only / embedding-only != analyzed)
+// GET    /api/ai/backfill        persisted progress (running + counters)
+// POST   /api/ai/backfill/cancel cancel pending backfill; normal capture
+//                                (ai_queue) is untouched either way
+//
+// Superuser-only: the backfill walks the WHOLE history, not per-user rows.
+// ─────────────────────────────────────────────────────────────────────────
+routerAdd("POST", "/api/ai/backfill", (e) => {
+  if (!e.auth) {
+    return e.json(401, { error: "Authentication required." });
+  }
+  if (e.auth.collection().name !== "_superusers") {
+    return e.json(403, { error: "Only the superuser service account can start a backfill." });
+  }
+  const utils = require(`${__hooks}/utils.js`);
+  // Optional { "max": <int> } body — parsed via bindBody (PocketBase request
+  // API); an empty body falls back to the bounded default snapshot size.
+  let maxItems;
+  try {
+    const data = new DynamicModel({ max: 0 });
+    e.bindBody(data);
+    if (data.max && data.max > 0) maxItems = data.max;
+  } catch (_) { /* empty body is fine — bounded default applies */ }
+  try {
+    const progress = utils.startAiBackfill(maxItems);
+    if (progress && progress.error) {
+      return e.json(500, progress);
+    }
+    return e.json(200, progress);
+  } catch (err) {
+    return e.json(500, { error: `backfill failed to start: ${err && err.message ? err.message : err}` });
+  }
+});
+
+routerAdd("GET", "/api/ai/backfill", (e) => {
+  if (!e.auth) {
+    return e.json(401, { error: "Authentication required." });
+  }
+  if (e.auth.collection().name !== "_superusers") {
+    return e.json(403, { error: "Only the superuser service account can read backfill progress." });
+  }
+  const utils = require(`${__hooks}/utils.js`);
+  try {
+    return e.json(200, utils.getAiBackfillProgress());
+  } catch (err) {
+    return e.json(500, { error: `backfill progress read failed: ${err && err.message ? err.message : err}` });
+  }
+});
+
+routerAdd("POST", "/api/ai/backfill/cancel", (e) => {
+  if (!e.auth) {
+    return e.json(401, { error: "Authentication required." });
+  }
+  if (e.auth.collection().name !== "_superusers") {
+    return e.json(403, { error: "Only the superuser service account can cancel a backfill." });
+  }
+  const utils = require(`${__hooks}/utils.js`);
+  try {
+    return e.json(200, utils.cancelAiBackfill());
+  } catch (err) {
+    return e.json(500, { error: `backfill cancel failed: ${err && err.message ? err.message : err}` });
+  }
+});
+
+// POST /api/clipboard/{id}/trigger-custom-prompt - Trigger custom prompt for a clipboard item
+routerAdd("POST", "/api/clipboard/{id}/trigger-custom-prompt", (e) => {
   const collection = $app.findCollectionByNameOrId("clipboard");
   const id = e.request.pathValue("id");
   const utils = require(`${__hooks}/utils.js`);
@@ -383,23 +473,30 @@ routerAdd("POST", "/api/clipboard/:id/trigger-custom-prompt", (e) => {
   }
 
   try {
-    const record = $app.dao().findRecordById(collection.id, id);
+    const record = $app.findRecordById(collection.id, id);
 
     if (!e.auth.collection().name.includes("superusers") && record.get("user") !== e.auth.id) {
       return e.json(403, { error: "Access denied" });
     }
 
-    // Get prompt_id from request body
-    const body = e.request.json();
+    // Parse the body through the event binder: Request has no .json() in this
+    // JSVM, so the previous e.request.json() threw and this route returned 400
+    // on every call.
+    const body = new DynamicModel({ prompt_id: "" });
+    try {
+      e.bindBody(body);
+    } catch (err) {
+      return e.json(400, { error: "Invalid JSON body" });
+    }
     const promptId = body.prompt_id;
-    
+
     if (!promptId) {
       return e.json(400, { error: "prompt_id is required" });
     }
     
     // Get custom prompt
     const customPromptCollection = $app.findCollectionByNameOrId("user_prompts");
-    const customPrompt = $app.dao().findRecordById(customPromptCollection.id, promptId);
+    const customPrompt = $app.findRecordById(customPromptCollection.id, promptId);
     
     // Check if user owns the prompt
     if (!e.auth.collection().name.includes("superusers") && customPrompt.get("user") !== e.auth.id) {
@@ -411,10 +508,26 @@ routerAdd("POST", "/api/clipboard/:id/trigger-custom-prompt", (e) => {
       return e.json(400, { error: "Custom prompt is disabled" });
     }
     
-    // Trigger custom prompt execution
-    utils.triggerCustomPrompt(record, customPrompt);
-    
-    return e.json(200, { status: "triggered", id: id });
+    // Trigger custom prompt execution. The hook exports executeCustomPrompt
+    // (there is no triggerCustomPrompt — this route used to throw a TypeError
+    // on every call), and the user_prompts schema stores the two arguments it
+    // needs: field_name (the JSON key) and prompt_text.
+    const fieldName = customPrompt.get("field_name");
+    const promptText = customPrompt.get("prompt_text");
+    if (!fieldName || !promptText) {
+      return e.json(400, {
+        error: "Custom prompt is missing field_name or prompt_text",
+      });
+    }
+
+    const result = utils.executeCustomPrompt(record, fieldName, promptText);
+    if (!result) {
+      return e.json(502, {
+        error: "Custom prompt execution failed (AI disabled or request failed)",
+      });
+    }
+
+    return e.json(200, { status: "triggered", id: id, result: result });
   } catch (err) {
     return e.json(400, { error: "Failed to trigger custom prompt", details: err.toString() });
   }

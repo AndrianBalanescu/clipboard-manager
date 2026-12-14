@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show HttpClient;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -15,6 +16,7 @@ import 'services/pocketbase_manager.dart';
 import 'services/diagnostics_service.dart';
 import 'services/server_log_sync.dart';
 import 'services/clipboard_service.dart';
+import 'services/notification_service.dart';
 import 'services/shortcut_service.dart';
 import 'screens/home_screen.dart';
 import 'screens/settings_window.dart';
@@ -37,7 +39,8 @@ ServerLogSync? _mainServerLogSync;
 ///   - ~360px tall (fits ~2-3 rows of cards, scrollable)
 ///   - bottom edge flush with the screen's visible (not menu-bar) bottom edge
 ///   - non-resizable (minimumSize == size), frameless, always-on-top
-Future<void> _repositionDock(DockOrientation orientation, {bool isFullScreen = false}) async {
+Future<void> _repositionDock(DockOrientation orientation,
+    {bool isFullScreen = false}) async {
   try {
     final primaryDisplay = await screenRetriever.getPrimaryDisplay();
     final screenWidth =
@@ -125,7 +128,12 @@ Future<bool> _applyWindowConfig({
       await windowManager.setBackgroundColor(backgroundColor);
     }
     await windowManager.setPreventClose(true);
-    await windowManager.hide();
+    // Deliberately do NOT end hidden: a launch that produces no visible window
+    // is indistinguishable from "the app did not start". Order the dock front
+    // explicitly — leaving it merely un-hidden was not enough on an accessory
+    // app (the NSWindow was never ordered front on a cold launch).
+    await windowManager.show();
+    await windowManager.focus();
   } catch (e) {
     print('⚠️ Window property configuration partially failed: $e');
   }
@@ -200,23 +208,99 @@ void _scheduleWindowConfig({
 // like "all items vanished". Render a compact, non-destructive placeholder
 // instead — the real exception plus stack trace is still captured in the
 // DiagnosticsService log buffer (Logs tab) via installGlobalErrorHooks.
-// Set ONCE here: reassigning per-build trips tests that verify
-// ErrorWidget.builder stayed untouched (window_focus_metadata_test).
+// Set ONCE here so the fallback remains stable across rebuilds.
 void _installErrorWidgetBuilder() {
   ErrorWidget.builder = (FlutterErrorDetails details) {
-    return Container(
-      alignment: Alignment.center,
-      padding: const EdgeInsets.all(12),
-      color: Colors.transparent,
-      child: Text(
-        '⚠ ${details.exceptionAsString()}',
-        textAlign: TextAlign.center,
-        style: const TextStyle(
-          fontSize: 11,
-          color: AppTheme.coralColor,
+    final contextDescription = details.context?.toDescription();
+    final location = [
+      if (details.library != null && details.library!.isNotEmpty)
+        details.library!,
+      if (contextDescription != null && contextDescription.isNotEmpty)
+        contextDescription,
+    ].join(' · ');
+    final stackExcerpt = details.stack
+        ?.toString()
+        .split('\n')
+        .where((line) => line.trim().isNotEmpty)
+        .take(6)
+        .join('\n');
+
+    // ErrorWidget is often inserted inside the scrollable clipboard grid. It
+    // must not create a nested scrollable or selectable-text drag recognizer:
+    // either can win the gesture arena and make the parent grid feel frozen.
+    return IgnorePointer(
+      child: Container(
+        alignment: Alignment.center,
+        margin: const EdgeInsets.all(6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: AppTheme.baseDark.withValues(alpha: 0.96),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: AppTheme.coralColor.withValues(alpha: 0.7)),
         ),
-        maxLines: 4,
-        overflow: TextOverflow.ellipsis,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded,
+                    size: 15, color: AppTheme.coralColor),
+                SizedBox(width: 6),
+                Text(
+                  'THIS CLIP FAILED TO RENDER',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    color: AppTheme.coralColor,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 5),
+            Text(
+              details.exceptionAsString(),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.textBright,
+              ),
+            ),
+            if (location.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                location,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 10,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+            if (stackExcerpt != null && stackExcerpt.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                stackExcerpt,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 9,
+                  fontFamily: 'monospace',
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+            const SizedBox(height: 5),
+            const Text(
+              'Open Diagnostics → Logs and expand the red Flutter entry for its stack.',
+              style: TextStyle(fontSize: 10, color: AppTheme.textSecondary),
+            ),
+          ],
+        ),
       ),
     );
   };
@@ -242,7 +326,8 @@ void main(List<String> args) async {
       final settingsPbManager = PocketBaseManager();
       try {
         await settingsPbManager.initialize();
-        await settingsWindowService.initialize(dataDir: settingsPbManager.dataDir);
+        await settingsWindowService.initialize(
+            dataDir: settingsPbManager.dataDir);
       } catch (e) {
         print('⚠️ Settings window PocketBase init error: $e');
       }
@@ -250,21 +335,20 @@ void main(List<String> args) async {
       _settingsServerLogSync = ServerLogSync(settingsWindowService);
       unawaited(_settingsServerLogSync!.start());
       final settingsClipboardService = ClipboardService(settingsWindowService);
-      // This engine only mirrors history for the sidebar statistics. Skip URL
-      // metadata prefetching: the main window already does that work, and doing
-      // it twice per copy would double the outbound requests for no benefit.
-      settingsClipboardService.prefetchUrlMetadata = false;
       final settingsProvider = SettingsProvider(settingsWindowService);
       final clipboardProvider = ClipboardProvider(
         settingsWindowService,
         settingsClipboardService,
         startMonitoring: false,
+        // This engine only mirrors history for the sidebar statistics. Skip URL
+        // metadata prefetching: the main window already does that work, and
+        // doing it twice per copy would double outbound requests for no gain.
+        prefetchUrlMetadata: false,
       );
       final viewProvider = ViewProvider();
       // The settings window runs in its own engine isolate but must NOT
       // re-register the global hot keys the main window already owns.
-      final shortcutService =
-          ShortcutService(ownsNativeRegistration: false);
+      final shortcutService = ShortcutService(ownsNativeRegistration: false);
       try {
         await shortcutService.initialize();
       } catch (_) {}
@@ -393,6 +477,23 @@ void main(List<String> args) async {
   final clipboardService = ClipboardService(pocketBaseService);
   final shortcutService = ShortcutService();
 
+  // Surface capture failures where the user will actually see them. The dock
+  // is small and often hidden, so a native Notification Center banner is the
+  // only reliable way to learn that clips stopped being recorded.
+  unawaited(NotificationService.instance.ensurePermission());
+  clipboardService.onCaptureFailure = (message, error) {
+    unawaited(NotificationService.instance.show(
+      title: 'Clipboard capture problem',
+      body: message.length > 180 ? '${message.substring(0, 180)}…' : message,
+    ));
+  };
+  clipboardService.onCaptureRecovered = (message) {
+    unawaited(NotificationService.instance.show(
+      title: 'Clipboard capture recovered',
+      body: message,
+    ));
+  };
+
   // Initialize and authenticate PocketBase
   try {
     await pocketBaseService.initialize(dataDir: pocketBaseManager.dataDir);
@@ -409,7 +510,10 @@ void main(List<String> args) async {
   // another instance), bring it back instead of leaving the dock with a dead
   // backend and "settings don't save". Deliberately best-effort and async so
   // it can never block the UI.
-  unawaited(_ensurePocketBaseAlive(pocketBaseManager, pocketBaseService));
+  unawaited(_ensurePocketBaseAlive(
+    pocketBaseManager,
+    pocketBaseService,
+  ));
 
   // Initialize global shortcuts
   await shortcutService.initialize();
@@ -454,16 +558,18 @@ void main(List<String> args) async {
 /// Keeps PocketBase alive for the main window and re-syncs the superuser
 /// session after a recovery.
 ///
-/// Checked every 45s; after the app has been running long enough for startup
-/// races to be over, a missing server is restarted with the same bundle the app
-/// uses, then the client re-authenticates. When another process owns the port
-/// (a production install running beside a dev build) the health probe fails
-/// but the restart is skipped — we never fight a server we didn't start.
+/// Checked every 45s. A TCP port probe alone is not enough: a wedged server
+/// keeps the port open but never answers, which is exactly the state that used
+/// to hang clipboard saves forever while the UI looked healthy. So the probe
+/// is an HTTP `/api/health` request with a hard timeout.
 Future<void> _ensurePocketBaseAlive(
   PocketBaseManager manager,
   PocketBaseService service,
 ) async {
   const interval = Duration(seconds: 45);
+  // One failed HTTP check could be a transient blip; require two in a row
+  // (~90s) before tearing down and restarting a server we started.
+  var unhealthyChecks = 0;
   while (true) {
     await Future<void>.delayed(interval);
     try {
@@ -471,8 +577,26 @@ Future<void> _ensurePocketBaseAlive(
         // Our server is not our responsibility (never started or gave up).
         continue;
       }
-      if (await manager.isServerRunning()) continue;
+      final tcpUp = await manager.isServerRunning();
+      final healthy = tcpUp && await _probeHealth(manager.port);
+      if (healthy) {
+        unhealthyChecks = 0;
+        continue;
+      }
+      if (tcpUp) {
+        unhealthyChecks++;
+        if (unhealthyChecks < 2) {
+          print('⚠️ PocketBase health probe failed; will retry before restart');
+          continue;
+        }
+      }
+      unhealthyChecks = 0;
 
+      // Never fight a server this process did not start.
+      if (!manager.weStartedServer) continue;
+
+      print('🔁 PocketBase unhealthy (tcp=$tcpUp, http=false); restarting');
+      await manager.stopServer();
       final started = await manager.startServer(
         createSuperuser: false,
         maxRetries: 1,
@@ -505,6 +629,27 @@ Future<void> _ensurePocketBaseAlive(
   }
 }
 
+/// HTTP-level health probe. Returns false when the server accepts the socket
+/// but never completes the request, which is the wedge that silently killed
+/// clipboard capture.
+Future<bool> _probeHealth(String port) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 3);
+  try {
+    final request = await client
+        .getUrl(Uri.parse('http://127.0.0.1:$port/api/health'))
+        .timeout(const Duration(seconds: 4));
+    final response =
+        await request.close().timeout(const Duration(seconds: 4));
+    await response.drain<void>().timeout(const Duration(seconds: 3));
+    return response.statusCode == 200;
+  } catch (_) {
+    return false;
+  } finally {
+    client.close(force: true);
+  }
+}
+
 class MyApp extends StatefulWidget {
   final PocketBaseManager pocketBaseManager;
   final ShortcutService shortcutService;
@@ -524,6 +669,12 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> with WindowListener {
   late KeyEventCallback _keyCallback;
+
+  /// Blur events inside this window are ignored. On a cold launch the dock is
+  /// shown but does not become the key window (the app is an accessory), which
+  /// fires onWindowBlur and used to hide it again within a frame — the launch
+  /// then looked like "the app never started".
+  DateTime _ignoreBlurUntil = DateTime.now().add(const Duration(seconds: 6));
 
   @override
   void initState() {
@@ -604,7 +755,8 @@ class _MyAppState extends State<MyApp> with WindowListener {
       SettingsWindow.open();
     };
 
-    widget.shortcutService.onViewSyncChanged = (Map<dynamic, dynamic> payload) async {
+    widget.shortcutService.onViewSyncChanged =
+        (Map<dynamic, dynamic> payload) async {
       if (!mounted) return;
       final vp = context.read<ViewProvider>();
       final cp = context.read<ClipboardProvider>();
@@ -658,6 +810,10 @@ class _MyAppState extends State<MyApp> with WindowListener {
   @override
   void onWindowBlur() {
     if (!mounted) return;
+    if (DateTime.now().isBefore(_ignoreBlurUntil)) {
+      debugPrint('🔵 WINDOW BLUR ignored (launch grace)');
+      return;
+    }
     debugPrint('🔵 WINDOW BLUR DETECTED');
     final vp = context.read<ViewProvider>();
     // Auto-hide when user clicks outside unless pinned

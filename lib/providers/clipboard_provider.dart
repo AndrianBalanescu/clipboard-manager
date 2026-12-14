@@ -169,8 +169,8 @@ class ClipboardProvider with ChangeNotifier {
     super.notifyListeners();
   }
 
-  // In-memory history cap. The PocketBase collection still keeps the full
-  // history on disk; this only bounds what we hold in RAM. 0 = unlimited.
+  // In-memory history cap; the server-side prune job applies this same
+  // configured value to persisted history. 0 = unlimited.
   // Prevents the linear memory growth reported by Maccy users (#384, #1080).
   int _historyLimit = 500;
 
@@ -185,8 +185,10 @@ class ClipboardProvider with ChangeNotifier {
   // Advanced search filters
   String? _filterTagId; // Filter by a specific tag
   String? _filterGroupId; // Filter by a specific group
-  String? _filterSourceApp; // Filter by source application (e.g. "Terminal", "VS Code")
-  String? _filterTriageCategory; // Filter by Jev triage category (e.g. "CODE", "URL", "TRANSIENT")
+  String?
+      _filterSourceApp; // Filter by source application (e.g. "Terminal", "VS Code")
+  String?
+      _filterTriageCategory; // Filter by Jev triage category (e.g. "CODE", "URL", "TRANSIENT")
   ContentTypeFilter _filterContentType = ContentTypeFilter.all;
   DateTime? _filterDateFrom;
   DateTime? _filterDateTo;
@@ -204,6 +206,7 @@ class ClipboardProvider with ChangeNotifier {
     this._pocketBaseService,
     this._clipboardService, {
     bool startMonitoring = true,
+    bool? prefetchUrlMetadata,
   }) {
     // Secondary engines (e.g. the settings window) must NOT run their own
     // clipboard watcher: it races the main window's monitor and re-reads the
@@ -211,7 +214,14 @@ class ClipboardProvider with ChangeNotifier {
     if (startMonitoring) {
       _clipboardService.startMonitoring();
     }
-    _initPrefetchSetting();
+    if (prefetchUrlMetadata != null) {
+      // Explicit engine-level override wins. Previously the async prefs load
+      // below could overwrite the settings window's "do not prefetch" flag a
+      // few milliseconds later, silently doubling outbound requests per copy.
+      _clipboardService.prefetchUrlMetadata = prefetchUrlMetadata;
+    } else {
+      _initPrefetchSetting();
+    }
   }
 
   Future<void> _initPrefetchSetting() async {
@@ -971,7 +981,9 @@ class ClipboardProvider with ChangeNotifier {
       list = list
           .where((item) =>
               item.sourceApp != null &&
-              item.sourceApp!.toLowerCase().contains(_filterSourceApp!.toLowerCase()))
+              item.sourceApp!
+                  .toLowerCase()
+                  .contains(_filterSourceApp!.toLowerCase()))
           .toList();
     }
 
@@ -1085,8 +1097,14 @@ class ClipboardProvider with ChangeNotifier {
     String? rerankModel,
     String? rerankApiKey,
   }) {
-    _searchQuery = query;
-    if (_isSemanticSearch && query != null && query.trim().isNotEmpty) {
+    final normalizedQuery = query?.trim();
+    _searchQuery = normalizedQuery == null || normalizedQuery.isEmpty
+        ? null
+        : normalizedQuery;
+    // Keep the current page sequence intact. Search filters the locally loaded
+    // cache; loadMore can then continue from the next server page without
+    // invalidating an in-flight initial history load or fetching duplicate pages.
+    if (_isSemanticSearch && _searchQuery != null) {
       triggerSemanticSearch(
         baseUrl: embeddingBaseUrl,
         apiKey: embeddingApiKey,

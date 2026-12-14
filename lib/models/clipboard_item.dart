@@ -308,6 +308,7 @@ class ClipboardItem {
       'tags_relation': tagIds,
       'group': groupId,
       if (userId != null) 'user': userId,
+      if (sourceApp != null) 'source_app': sourceApp,
       if (ai.isNotEmpty) 'ai': ai,
     };
   }
@@ -326,6 +327,7 @@ class ClipboardItem {
     List<String>? tagIds,
     String? groupId,
     String? userId,
+    String? sourceApp,
   }) {
     return ClipboardItem(
       id: id ?? this.id,
@@ -341,6 +343,7 @@ class ClipboardItem {
       tagIds: tagIds ?? this.tagIds,
       groupId: groupId ?? this.groupId,
       userId: userId ?? this.userId,
+      sourceApp: sourceApp ?? this.sourceApp,
     );
   }
 }

@@ -111,6 +111,7 @@ class _DiagnosticsBarState extends State<DiagnosticsBar> {
                 icon: Icons.bug_report_rounded,
                 badge: errors,
                 badgeColor: AppTheme.coralColor,
+                tooltip: 'Open error logs',
                 onTap: () => showDiagnosticsPanel(context, initialTab: 2),
               ),
             ],
@@ -128,6 +129,7 @@ class _BarButton extends StatelessWidget {
     required this.onTap,
     this.badge = 0,
     this.badgeColor = Colors.redAccent,
+    this.tooltip,
   });
 
   final String label;
@@ -135,46 +137,51 @@ class _BarButton extends StatelessWidget {
   final VoidCallback onTap;
   final int badge;
   final Color badgeColor;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 11, color: AppTheme.textSecondary),
-            const SizedBox(width: 3),
-            Text(
-              label,
-              style: const TextStyle(
-                fontSize: 9.5,
-                fontWeight: FontWeight.w600,
-                color: AppTheme.textSecondary,
-              ),
-            ),
-            if (badge > 0) ...[
+    return Tooltip(
+      message: tooltip ?? label,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 11, color: AppTheme.textSecondary),
               const SizedBox(width: 3),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
-                decoration: BoxDecoration(
-                  color: badgeColor.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(8),
+              Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.textSecondary,
                 ),
-                child: Text(
-                  badge > 99 ? '99+' : '$badge',
-                  style: TextStyle(
-                    fontSize: 8.5,
-                    fontWeight: FontWeight.w700,
-                    color: badgeColor,
+              ),
+              if (badge > 0) ...[
+                const SizedBox(width: 3),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: badgeColor.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    badge > 99 ? '99+' : '$badge',
+                    style: TextStyle(
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w700,
+                      color: badgeColor,
+                    ),
                   ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
@@ -224,8 +231,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
     final buffer = StringBuffer();
     if (_tab == 1) {
       for (final e in _service.network) {
-        buffer.writeln(
-            '${e.timestamp.toIso8601String()} ${e.method} ${e.url} '
+        buffer.writeln('${e.timestamp.toIso8601String()} ${e.method} ${e.url} '
             '-> ${e.error ?? e.statusCode} (${e.durationMs}ms)'
             '${e.note == null ? '' : ' | ${e.note}'}');
       }
@@ -249,7 +255,8 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
 
     return Dialog(
       alignment: Alignment.bottomLeft,
-      insetPadding: const EdgeInsets.only(left: 12, bottom: 40, right: 12, top: 24),
+      insetPadding:
+          const EdgeInsets.only(left: 12, bottom: 40, right: 12, top: 24),
       backgroundColor: isDark ? AppTheme.baseDark : AppTheme.surfaceLight,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: SizedBox(
@@ -276,8 +283,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
                   const SizedBox(width: 7),
                   const Text(
                     'Diagnostics',
-                    style:
-                        TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(width: 14),
                   _TabChip(
@@ -317,14 +323,16 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
               ),
             ),
             Expanded(
-              child: IndexedStack(
-                index: _tab,
-                children: [
-                  _buildStats(isDark),
-                  _buildNetwork(isDark),
-                  _buildLogs(isDark),
-                ],
-              ),
+              // Build only the selected tab. With IndexedStack all three tabs
+              // were built on every frame, so a failure inside Stats (a null
+              // unwrap) replaced the entire diagnostics dialog with the
+              // "clip failed to render" placeholder and made the Logs tab look
+              // broken even when the log buffer was full.
+              child: switch (_tab) {
+                0 => _buildStats(isDark),
+                1 => _buildNetwork(isDark),
+                _ => _buildLogs(isDark),
+              },
             ),
           ],
         ),
@@ -351,20 +359,61 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
       tags: cp.tags.map((t) => t.name).toList(),
     );
     final breakdown = stats.contentTypeBreakdown;
+    final cs = cp.clipboardService;
 
     final cards = <(String, String, IconData, Color)>[
-      ('Clips', '${stats.totalItems}', Icons.content_copy_outlined,
-          AppTheme.primaryColor),
-      ('Copy events', '${stats.totalCopyEvents}', Icons.copy_all_outlined,
-          const Color(0xFF4C8DFF)),
-      ('Favorites', '${stats.favoritedCount}', Icons.star_outline,
-          const Color(0xFFF0A93B)),
-      ('AI analyzed', '${stats.aiAnalyzedCount}',
-          Icons.auto_awesome_outlined, AppTheme.emeraldColor),
-      ('Tags', '${cp.tags.length}', Icons.label_outline_rounded,
-          AppTheme.primaryColor),
-      ('Text stored', _fmtBytes(stats.totalTextSizeBytes),
-          Icons.sd_storage_outlined, AppTheme.primaryColor),
+      (
+        'Clips',
+        '${stats.totalItems}',
+        Icons.content_copy_outlined,
+        AppTheme.primaryColor
+      ),
+      (
+        'Copy events',
+        '${stats.totalCopyEvents}',
+        Icons.copy_all_outlined,
+        const Color(0xFF4C8DFF)
+      ),
+      (
+        'Favorites',
+        '${stats.favoritedCount}',
+        Icons.star_outline,
+        const Color(0xFFF0A93B)
+      ),
+      (
+        'AI analyzed',
+        '${stats.aiAnalyzedCount}',
+        Icons.auto_awesome_outlined,
+        AppTheme.emeraldColor
+      ),
+      (
+        'Tags',
+        '${cp.tags.length}',
+        Icons.label_outline_rounded,
+        AppTheme.primaryColor
+      ),
+      (
+        'Text stored',
+        _fmtBytes(stats.totalTextSizeBytes),
+        Icons.sd_storage_outlined,
+        AppTheme.primaryColor
+      ),
+      (
+        'Capture',
+        cs.isCaptureHealthy ? 'Healthy' : '${cs.consecutiveFailures} fails',
+        cs.isCaptureHealthy
+            ? Icons.check_circle_outline_rounded
+            : Icons.error_outline_rounded,
+        cs.isCaptureHealthy ? AppTheme.emeraldColor : Colors.redAccent,
+      ),
+      (
+        'Last clip',
+        cs.lastSuccessfulSaveAt == null
+            ? '—'
+            : _fmtTime(cs.lastSuccessfulSaveAt!),
+        Icons.schedule_send_outlined,
+        AppTheme.primaryColor,
+      ),
     ];
 
     return Column(
@@ -433,22 +482,49 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
         : ((s.totalRequests - s.failedRequests) / s.totalRequests) * 100;
 
     final cards = <(String, String, IconData, Color)>[
-      ('Uptime', _fmtDuration(s.uptime), Icons.schedule_rounded,
-          AppTheme.primaryColor),
-      ('Requests', '${s.totalRequests}', Icons.http_rounded,
-          const Color(0xFF4C8DFF)),
-      ('Failed', '${s.failedRequests}', Icons.error_outline_rounded,
-          Colors.redAccent),
-      ('Success', '${successRate.toStringAsFixed(1)}%',
-          Icons.check_circle_outline_rounded, Colors.green),
-      ('Avg latency', '${s.avgDurationMs.toStringAsFixed(0)} ms',
-          Icons.speed_rounded, const Color(0xFFF0A93B)),
-      ('In flight', '${s.inFlight}', Icons.sync_rounded,
-          AppTheme.emeraldColor),
-      ('Log entries', '${s.logs.length}', Icons.notes_rounded,
-          AppTheme.primaryColor),
-      ('Errors logged', '${s.errorLogCount}', Icons.bug_report_rounded,
-          Colors.redAccent),
+      (
+        'Uptime',
+        _fmtDuration(s.uptime),
+        Icons.schedule_rounded,
+        AppTheme.primaryColor
+      ),
+      (
+        'Requests',
+        '${s.totalRequests}',
+        Icons.http_rounded,
+        const Color(0xFF4C8DFF)
+      ),
+      (
+        'Failed',
+        '${s.failedRequests}',
+        Icons.error_outline_rounded,
+        Colors.redAccent
+      ),
+      (
+        'Success',
+        '${successRate.toStringAsFixed(1)}%',
+        Icons.check_circle_outline_rounded,
+        Colors.green
+      ),
+      (
+        'Avg latency',
+        '${s.avgDurationMs.toStringAsFixed(0)} ms',
+        Icons.speed_rounded,
+        const Color(0xFFF0A93B)
+      ),
+      ('In flight', '${s.inFlight}', Icons.sync_rounded, AppTheme.emeraldColor),
+      (
+        'Log entries',
+        '${s.logs.length}',
+        Icons.notes_rounded,
+        AppTheme.primaryColor
+      ),
+      (
+        'Errors logged',
+        '${s.errorLogCount}',
+        Icons.bug_report_rounded,
+        Colors.redAccent
+      ),
     ];
 
     return ListView(
@@ -512,9 +588,8 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
   // ────────────────────────── Network tab ──────────────────────────
 
   Widget _buildNetwork(bool isDark) {
-    final entries = _service.network
-        .where((e) => !_errorsOnlyNetwork || e.failed)
-        .toList();
+    final entries =
+        _service.network.where((e) => !_errorsOnlyNetwork || e.failed).toList();
 
     return Column(
       children: [
@@ -525,8 +600,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
               FilterChip(
                 label: const Text('All', style: TextStyle(fontSize: 11)),
                 selected: !_errorsOnlyNetwork,
-                onSelected: (_) =>
-                    setState(() => _errorsOnlyNetwork = false),
+                onSelected: (_) => setState(() => _errorsOnlyNetwork = false),
                 visualDensity: VisualDensity.compact,
               ),
               const SizedBox(width: 8),
@@ -783,8 +857,8 @@ class _BreakdownCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title,
-              style: const TextStyle(
-                  fontSize: 11.5, fontWeight: FontWeight.w700)),
+              style:
+                  const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
           const SizedBox(height: 8),
           if (data.isEmpty)
             Text(emptyText,
@@ -813,8 +887,8 @@ class _BreakdownCard extends StatelessWidget {
                         child: LinearProgressIndicator(
                           value: max == 0 ? 0 : e.value / max,
                           minHeight: 6,
-                          backgroundColor: AppTheme.primaryColor
-                              .withValues(alpha: 0.10),
+                          backgroundColor:
+                              AppTheme.primaryColor.withValues(alpha: 0.10),
                           valueColor: AlwaysStoppedAnimation<Color>(
                             _barColor(e.key),
                           ),
@@ -871,9 +945,7 @@ class _NetworkTile extends StatelessWidget {
     // Discovery probes are expected to miss when the service isn't running, so
     // they render neutral instead of red (they also don't count as failures).
     final statusColor = entry.soft
-        ? (entry.isFailureLike
-            ? AppTheme.textSecondary
-            : Colors.green)
+        ? (entry.isFailureLike ? AppTheme.textSecondary : Colors.green)
         : (failed
             ? Colors.redAccent
             : ((entry.statusCode ?? 200) >= 300
@@ -969,9 +1041,8 @@ class _NetworkTile extends StatelessWidget {
                   style: TextStyle(
                       fontSize: 10,
                       fontFamily: 'monospace',
-                      color: failed
-                          ? Colors.redAccent
-                          : AppTheme.textSecondary),
+                      color:
+                          failed ? Colors.redAccent : AppTheme.textSecondary),
                 ),
                 if (entry.responseBytes != null) ...[
                   const SizedBox(width: 6),
@@ -997,8 +1068,7 @@ class _NetworkTile extends StatelessWidget {
                 entry.error!,
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 10.5, color: Colors.redAccent),
+                style: const TextStyle(fontSize: 10.5, color: Colors.redAccent),
               ),
             ],
             if (entry.note != null && entry.note!.isNotEmpty) ...[
@@ -1068,9 +1138,7 @@ class _LogTile extends StatelessWidget {
                   child: Text(
                     entry.level.label,
                     style: TextStyle(
-                        fontSize: 9,
-                        fontWeight: FontWeight.w800,
-                        color: color),
+                        fontSize: 9, fontWeight: FontWeight.w800, color: color),
                   ),
                 ),
                 const SizedBox(width: 6),
@@ -1101,12 +1169,13 @@ class _LogTile extends StatelessWidget {
             ),
             if (expanded && entry.error != null) ...[
               const SizedBox(height: 6),
-              Text(
+              SelectableText(
                 entry.error!,
                 style: TextStyle(
-                    fontSize: 10.5,
-                    fontFamily: 'monospace',
-                    color: color),
+                  fontSize: 10.5,
+                  fontFamily: 'monospace',
+                  color: color,
+                ),
               ),
             ],
           ],

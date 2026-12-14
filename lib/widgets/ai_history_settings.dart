@@ -43,7 +43,6 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
 
   static const _pollInterval = Duration(seconds: 3);
   static const _maxConsecutivePollErrors = 4;
-  static const _startGraceWindow = Duration(seconds: 30);
 
   late final PocketBaseService _pb;
 
@@ -179,7 +178,9 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
       _statusError = null;
     });
     try {
-      await _pb.startAiBackfill();
+      final response = await _pb.startAiBackfill();
+      if (!mounted) return;
+      setState(() => _status = _BackfillStatus.fromMap(response));
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -192,8 +193,7 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
     setState(() => _starting = false);
     // The job may report running on its first status poll slightly later;
     // keep polling for a short grace window even before `running` flips.
-    _gracePollUntil = DateTime.now().add(_startGraceWindow);
-    await _refreshStatus();
+    _syncPolling(_status?.running ?? false);
   }
 
   Future<void> _cancel() async {
@@ -660,11 +660,12 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
 
   String? _serverNote(_BackfillStatus? status) {
     if (status == null) return null;
-    for (final key in const ['message', 'note', 'last_error']) {
+    final notes = <String>[];
+    for (final key in const ['message', 'note', 'last_error', 'last_skip']) {
       final v = _statusString(status.raw[key]);
-      if (v.isNotEmpty) return '$key: $v';
+      if (v.isNotEmpty) notes.add('$key: $v');
     }
-    return null;
+    return notes.isEmpty ? null : notes.join('\n');
   }
 
   Widget _progressBar(_BackfillStatus status) {
