@@ -610,6 +610,10 @@ Future<void> _ensurePocketBaseAlive(
       await service.reconnect();
       print('🔁 PocketBase recovered; superuser session re-established: '
           '${service.isAuthenticated}');
+      DiagnosticsService.instance.info(
+          'pocketbase',
+          'Self-heal restarted PocketBase on port ${manager.port}; '
+          'superuser auth=${service.isAuthenticated}. Realtime streams re-subscribe.');
       // The startup loadItems may have exhausted its retries while the
       // server was still down (boot race), leaving the UI stuck on the
       // empty state forever even though capture kept working. Reload the
@@ -624,6 +628,9 @@ Future<void> _ensurePocketBaseAlive(
         }
       } catch (_) {}
     } catch (e) {
+      DiagnosticsService.instance.error(
+          'pocketbase', 'PocketBase self-heal check crashed; retrying in 45s',
+          error: e);
       print('⚠️ PocketBase self-heal check failed: $e');
     }
   }

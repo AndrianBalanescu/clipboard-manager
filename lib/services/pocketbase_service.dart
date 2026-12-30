@@ -79,7 +79,8 @@ class PocketBaseService {
     _pb = PocketBase(_baseUrl);
 
     // Load admin email from environment
-    _adminEmail = Platform.environment['PB_SUPERUSER_EMAIL'] ?? _defaultAdminEmail;
+    _adminEmail =
+        Platform.environment['PB_SUPERUSER_EMAIL'] ?? _defaultAdminEmail;
 
     // Load the per-install admin password written by PocketBaseManager.
     if (dataDir != null) {
@@ -89,7 +90,10 @@ class PocketBaseService {
         if (await passFile.exists()) {
           _adminPassword = (await passFile.readAsString()).trim();
         }
-      } catch (_) {}
+      } catch (e) {
+        DiagnosticsService.instance.warn('pocketbase',
+            'could not read admin password file', error: e);
+      }
     }
 
     // Auto-authenticate as admin superuser. The server may still be booting
@@ -135,7 +139,172 @@ class PocketBaseService {
     await initialize(url: _baseUrl);
   }
 
-  // Clipboard Items - Use hooks API endpoints for POST/DELETE, standard API for GET
+  Future<int> getClipboardItemCount({String? filter}) async {
+    if (!_initialized) await initialize();
+    final result = await _pb.collection('clipboard').getList(
+          page: 1,
+          perPage: 1,
+          filter: filter,
+        );
+    return result.totalItems;
+  }
+
+  /// Sidebar counters over the ENTIRE clipboard collection via PocketBase
+  /// `perPage: 1` totalItems counts — never bounded by loaded pages.
+  Future<Map<String, int>> getSidebarStats({
+    String? favoritesTagId,
+  }) async {
+    if (!_initialized) await initialize();
+    String esc(String s) => s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+    final counts = await Future.wait([
+      getClipboardItemCount(),
+      favoritesTagId != null
+          ? getClipboardItemCount(filter: 'tags_relation = "${esc(favoritesTagId)}"')
+          : Future.value(0),
+      getClipboardItemCount(filter: 'ai != null && ai != ""'),
+    ]);
+    return {
+      'total': counts[0],
+      'favorites': counts[1],
+      'aiAnalyzed': counts[2],
+      'copies': await getTotalCopyEvents(),
+    };
+  }
+
+  /// Sum of `copied_at` timestamps across the ENTIRE database. Fetches only
+  /// `id` and `copied_at` fields page by page — lightweight and not capped by
+  /// the UI's 200-item page size.
+  Future<int> getTotalCopyEvents() async {
+    if (!_initialized) await initialize();
+    var total = 0;
+    var page = 1;
+    while (page <= 10000) {
+      final res = await _pb.collection('clipboard').getList(
+        page: page,
+        perPage: 500,
+        skipTotal: page > 1,
+        fields: 'copied_at',
+      );
+      for (final record in res.items) {
+        total += ClipboardItem.fromRecord(record).copiedAt.length;
+      }
+      if (res.items.length < 500) break;
+      page++;
+    }
+    return total;
+  }
+
+  /// Content-type counts over the ENTIRE database using indexed triage
+  /// category + stored file flag instead of scanning text locally.
+  /// Buckets: CODE, URL, DATA, PROSE/MISC, TRANSIENT/CREDENTIAL, Images, Other.
+  Future<Map<String, int>> getGlobalContentTypeCounts() async {
+    if (!_initialized) await initialize();
+    const keys = ['CODE', 'URL', 'DATA', 'PROSE', 'OTHER', 'IMAGE'];
+    final counts = await Future.wait([
+      getClipboardItemCount(filter: 'ai._triage.category = "CODE"'),
+      getClipboardItemCount(filter: 'ai._triage.category = "URL"'),
+      getClipboardItemCount(filter: 'ai._triage.category = "DATA"'),
+      getClipboardItemCount(
+        filter: '(ai._triage.category = "PROSE" || ai._triage.category = "MISC") && (file = "" || file = null)',
+      ),
+      getClipboardItemCount(
+        filter: '(ai._triage.category = "" || ai._triage.category = null || ai._triage.category = "TRANSIENT" || ai._triage.category = "CREDENTIAL") && (file = "" || file = null)',
+      ),
+      getClipboardItemCount(filter: 'file != "" && file != null'),
+    ]);
+    final out = <String, int>{};
+    for (var i = 0; i < keys.length; i++) {
+      out[keys[i]] = counts[i];
+    }
+    return out;
+  }
+
+  /// Most-copied items across the ENTIRE database. `copied_at` is a JSON array
+  /// so PocketBase cannot sort by its length server-side; walk every page and
+  /// pick the top [limit] by copy-event count (and peak creation hour).
+  Future<Map<String, dynamic>> getGlobalTopCopied({
+    int limit = 5,
+  }) async {
+    if (!_initialized) await initialize();
+    final all = <ClipboardItem>[];
+    var page = 1;
+    while (true) {
+      final batch = await getClipboardItems(
+        page: page,
+        perPage: 500,
+        sort: '-created_at',
+      );
+      all.addAll(batch);
+      if (batch.length < 500 || page >= 1000) break;
+      page++;
+    }
+    final byCopies = List<ClipboardItem>.from(all)
+      ..sort((a, b) => b.copiedAt.length.compareTo(a.copiedAt.length));
+    final top = byCopies
+        .where((i) => i.copiedAt.isNotEmpty)
+        .take(limit)
+        .toList();
+
+    final hourCounts = List<int>.filled(24, 0);
+    for (final item in all) {
+      hourCounts[item.createdAt.hour]++;
+    }
+    var peakHour = -1;
+    var maxHourCount = 0;
+    for (var h = 0; h < 24; h++) {
+      if (hourCounts[h] > maxHourCount) {
+        maxHourCount = hourCounts[h];
+        peakHour = h;
+      }
+    }
+    return {'items': top, 'peakHour': peakHour, 'scanned': all.length};
+  }
+
+  /// Returns globally aggregated clip counts from PocketBase pagination metadata.
+  Future<Map<String, dynamic>> getClipboardStats() async {
+    if (!_initialized) await initialize();
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+    String pbDateTime(DateTime value) =>
+        value.toUtc().toIso8601String().replaceFirst('T', ' ');
+
+    final today = pbDateTime(todayStart);
+    final weekStart = pbDateTime(todayStart.subtract(const Duration(days: 6)));
+    final results = await Future.wait([
+      _pb.collection('clipboard').getList(page: 1, perPage: 1),
+      _pb.collection('clipboard').getList(
+            page: 1,
+            perPage: 1,
+            filter: 'created_at >= "$today"',
+          ),
+      _pb.collection('clipboard').getList(
+            page: 1,
+            perPage: 1,
+            filter: 'created_at >= "$weekStart"',
+          ),
+    ]);
+    final dailyResults = <Future<dynamic>>[];
+    for (var offset = 6; offset >= 0; offset--) {
+      final dayStart = todayStart.subtract(Duration(days: offset));
+      final nextDay = dayStart.add(const Duration(days: 1));
+      dailyResults.add(_pb.collection('clipboard').getList(
+            page: 1,
+            perPage: 1,
+            filter: 'created_at >= "${pbDateTime(dayStart)}" && '
+                'created_at < "${pbDateTime(nextDay)}"',
+          ));
+    }
+    final dailyCounts = (await Future.wait(dailyResults))
+        .map((result) => result.totalItems as int)
+        .toList();
+    return {
+      'total': results[0].totalItems,
+      'today': results[1].totalItems,
+      'last7Days': results[2].totalItems,
+      'dailyCounts': dailyCounts,
+    };
+  }
+
   Future<List<ClipboardItem>> getClipboardItems({
     int page = 1,
     int perPage = 200,
@@ -152,7 +321,11 @@ class PocketBaseService {
 
       // Add search filter if provided
       if (search != null && search.isNotEmpty) {
-        final escapedQuery = search.replaceAll("'", "\\'");
+        final escapedQuery =
+            search.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
+        // json is a JSON column: `~` substring-matches its serialized form.
+        // Verified live: `json ?= 'the'` matched 0/1001 records while `json ~`
+        // matched 20 — the old `?=` silently dropped the json hits.
         final searchFilter =
             "(text ~ '$escapedQuery' || json ~ '$escapedQuery')";
         if (finalFilter != null && finalFilter.isNotEmpty) {
@@ -404,8 +577,10 @@ class PocketBaseService {
           method: 'POST',
           body: {'ids': ids},
         );
-      } catch (_) {
+      } catch (e) {
         // Fallback: delete one-by-one if batch endpoint isn't available
+        DiagnosticsService.instance.warn('pocketbase',
+            'batch-delete failed; falling back to one-by-one delete', error: e);
         for (final id in ids) {
           try {
             await _pb.collection('clipboard').delete(id);
@@ -414,7 +589,8 @@ class PocketBaseService {
           }
         }
       }
-      print('Retention cleanup: deleted ${ids.length} items older than $days days');
+      print(
+          'Retention cleanup: deleted ${ids.length} items older than $days days');
       return ids.length;
     } catch (e) {
       print('Retention cleanup error: $e');
@@ -436,7 +612,9 @@ class PocketBaseService {
 
     // Fetch all items sorted by most-recently-updated first.
     // The first occurrence of each normalized content is the keeper.
-    final allItems = await getClipboardItems(sort: '-updated', perPage: 500);
+    // The collection field is `updated_at`; sorting by the nonexistent
+    // `-updated` made PocketBase answer 400 and Deduplicate always failed.
+    final allItems = await getClipboardItems(sort: '-updated_at', perPage: 500);
     if (allItems.length < 2) return 0;
 
     final seen = <String, String>{}; // normalized content -> keeper id
@@ -466,7 +644,10 @@ class PocketBaseService {
         method: 'POST',
         body: {'ids': dupesToDelete},
       );
-    } catch (_) {
+    } catch (e) {
+      DiagnosticsService.instance.warn('pocketbase',
+          'dedupe batch-delete failed; falling back to one-by-one delete',
+          error: e);
       for (final id in dupesToDelete) {
         try {
           await _pb.collection('clipboard').delete(id);
@@ -651,6 +832,10 @@ class PocketBaseService {
   /// Cancels only the historical job; ordinary capture analysis stays queued.
   Future<Map<String, dynamic>> cancelAiBackfill() =>
       _aiBackfillRequest('/api/ai/backfill/cancel', method: 'POST');
+
+  /// Whole-history analysis coverage: {total, analyzed, pending, ...}.
+  Future<Map<String, dynamic>> getAiAnalysisCoverage() =>
+      _aiBackfillRequest('/api/ai/coverage', method: 'GET');
 
   Future<Map<String, dynamic>> _aiBackfillRequest(String route,
       {required String method}) async {
@@ -916,18 +1101,26 @@ class PocketBaseService {
       );
       return result.items.map(_appLogToJson).toList();
     } catch (e) {
-      DiagnosticsService.instance.debug(
-          'pocketbase', 'app_logs not readable yet: $e');
+      DiagnosticsService.instance
+          .debug('pocketbase', 'app_logs not readable yet: $e');
       return [];
     }
   }
 
   /// Subscribes to newly created server-side log records and returns the
-  /// unsubscribe callback for the caller to keep.
+  /// unsubscribe callback for the caller to keep. [onDisconnect] fires when the
+  /// SDK reports the stream failed (e.g. PocketBase restarted), so the caller
+  /// can re-subscribe instead of staying silently frozen.
   Future<UnsubscribeFunc> subscribeAppLogs(
-    void Function(Map<String, dynamic> record) onRecord,
-  ) async {
+    void Function(Map<String, dynamic> record) onRecord, {
+    void Function()? onDisconnect,
+  }) async {
     if (!_initialized) await initialize();
+    // The SDK reports a dropped SSE stream on the client-level realtime hook,
+    // not per subscription. Install it so the caller can re-subscribe.
+    if (onDisconnect != null) {
+      _pb.realtime.onDisconnect = (_) => onDisconnect();
+    }
     final subscription = await _pb.collection('app_logs').subscribe('*', (e) {
       if (e.action != 'create') return;
       final record = e.record;

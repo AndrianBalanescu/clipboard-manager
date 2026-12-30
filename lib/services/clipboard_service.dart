@@ -706,8 +706,10 @@ class ClipboardService {
           _cachedS1Model = settings['s1_model'] as String?;
           _cachedS1ApiKey = settings['s1_api_key'] as String?;
           _lastS1SettingsFetch = now;
-        } catch (_) {
+        } catch (e) {
           // If PB read fails, retain current cached values
+          DiagnosticsService.instance.warn('clipboard',
+              'S1 settings refresh failed; using cached values', error: e);
         }
       }
 
