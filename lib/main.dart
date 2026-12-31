@@ -462,20 +462,25 @@ void main(List<String> args) async {
   final pocketBaseManager = PocketBaseManager();
   await pocketBaseManager.initialize();
 
-  final serverRunning = await pocketBaseManager.isServerRunning();
-  if (!serverRunning) {
-    print('🚀 Attempting to start PocketBase server...');
-    final started = await pocketBaseManager.startServer(maxRetries: 2);
-    if (!started) {
-      DiagnosticsService.instance.error(
-          'pocketbase',
-          'Initial PocketBase startup failed after retries; clipboard history cannot save copies. Check bundled server binary, database directory permissions, and port ${pocketBaseManager.port}.');
-      unawaited(NotificationService.instance.show(
-          title: 'Clipboard history unavailable',
-          body: 'PocketBase did not start. Copies may not be saved; open Diagnostics → Logs for the startup error.'));
-      print('⏳ Waiting additional time for server to start...');
-      await Future.delayed(const Duration(seconds: 2));
-    }
+  // Always go through startServer: it verifies the listener actually owns THIS
+  // data directory. A bare isServerRunning() probe treats any PocketBase on
+  // :8099 as ours, so an unrelated server on the same port made the app read
+  // someone else's database and fail every query with "Missing collection
+  // context" (observed on Linux, where another PocketBase listened on *:8099).
+  final started = await pocketBaseManager.startServer(maxRetries: 2);
+  if (!started) {
+    DiagnosticsService.instance.error(
+        'pocketbase',
+        'PocketBase unavailable: port ${pocketBaseManager.port} is held by '
+        'another process or the server failed to start after retries. '
+        'Clipboard history cannot save copies. Check what listens on '
+        '${pocketBaseManager.port} and the database directory permissions.');
+    unawaited(NotificationService.instance.show(
+        title: 'Clipboard history unavailable',
+        body: 'PocketBase could not start or its port is taken by another app. '
+            'Copies may not be saved; open Diagnostics → Logs for the details.'));
+    print('⏳ Waiting additional time for server to start...');
+    await Future.delayed(const Duration(seconds: 2));
   }
 
   // Initialize services

@@ -9,7 +9,16 @@ import 'package:path/path.dart' as path;
 /// Handles starting, stopping, and checking if PocketBase is running
 /// Enforces single instance and bundles migrations/hooks
 class PocketBaseManager {
+  /// Preferred port. Not a hard requirement: if another PocketBase (or any
+  /// process) already listens here, the app picks a free port instead of
+  /// refusing to run. On the homelab an unrelated PocketBase held *:8099, so
+  /// the app connected to a foreign database and every query 404'd with
+  /// "Missing collection context".
   static const String _defaultPort = '8099';
+
+  /// Port this instance actually serves on. Starts at [_defaultPort] and moves
+  /// to a free port when that one is taken by a process that is not ours.
+  String _activePort = _defaultPort;
   // Default admin email; can be overridden via PB_SUPERUSER_EMAIL env var.
   // No hardcoded password - generated randomly on first boot and stored in .pb_admin_pass
   static const String _defaultAdminEmail = 'admin@clipboard.local';
@@ -33,7 +42,7 @@ class PocketBaseManager {
   /// default and the app starts failing every request with
   /// "Too many open files (errno = 24)".
   Future<bool> isServerRunning({String? port}) async {
-    final checkPort = port ?? _defaultPort;
+    final checkPort = port ?? _activePort;
     Socket? socket;
     try {
       socket = await Socket.connect('127.0.0.1', int.parse(checkPort),
@@ -52,9 +61,14 @@ class PocketBaseManager {
   Future<bool> _serverUsesDataDir(String dataDir) async {
     if (!Platform.isMacOS && !Platform.isLinux) return false;
     try {
+      // NOTE: `-iTCP:127.0.0.1:PORT` is rejected by lsof on BOTH macOS (4.91)
+      // and Linux (4.99) with "unacceptable port specification", which made
+      // this ownership check silently return false forever. `-i:PORT` is the
+      // portable form. A listener on *:PORT matches too, and the `ps` check
+      // below still requires `--dir=<our data dir>` before we claim it.
       final listeners = await Process.run(
         'lsof',
-        ['-nP', '-t', '-iTCP:127.0.0.1:$_defaultPort', '-sTCP:LISTEN'],
+        ['-nP', '-t', '-i:$_activePort', '-sTCP:LISTEN'],
       );
       if (listeners.exitCode != 0) return false;
 
@@ -75,6 +89,22 @@ class PocketBaseManager {
       print('⚠️ Could not verify PocketBase data directory: $e');
     }
     return false;
+  }
+
+  /// Finds a free loopback port to serve on when the preferred one is taken.
+  Future<String?> _findFreePort() async {
+    for (var candidate = 18099; candidate < 18150; candidate++) {
+      try {
+        final socket = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4, candidate,
+            shared: false);
+        await socket.close();
+        return '$candidate';
+      } catch (_) {
+        continue;
+      }
+    }
+    return null;
   }
 
   Future<bool> _waitForPortRelease({
@@ -625,6 +655,11 @@ class PocketBaseManager {
   /// [maxRetries] - Maximum number of retry attempts (default: 1)
   Future<bool> startServer(
       {bool createSuperuser = true, int maxRetries = 1}) async {
+    // Every attempt starts from the preferred port; only a proven collision
+    // moves us off it. Without this a port picked in an earlier run would
+    // linger in memory and be probed forever.
+    _activePort = _defaultPort;
+
     if (_isRunning) {
       print('⚠️ PocketBase is already running (this instance)');
       return true;
@@ -640,18 +675,23 @@ class PocketBaseManager {
       final ownsListener = await _serverUsesDataDir(_dataDir!);
       if (ownsListener) {
         print('✅ PocketBase server for $_dataDir is already running on '
-            'port $_defaultPort');
+            'port $_activePort');
         _isRunning = true;
         _weStartedServer = false;
         return true;
       }
 
-      print('⚠️ Port $_defaultPort is occupied by PocketBase using another '
+      print('⚠️ Port $_activePort is occupied by PocketBase using another '
           'data directory; refusing to show an unrelated clipboard history.');
       if (!await _waitForPortRelease()) {
-        print('⚠️ Could not restart PocketBase for $_dataDir because '
-            'port $_defaultPort remains in use.');
-        return false;
+        final free = await _findFreePort();
+        if (free == null) {
+          print('⚠️ Could not restart PocketBase for $_dataDir: port '
+              '$_defaultPort is in use and no free port could be found.');
+          return false;
+        }
+        print('ℹ️ Port $_activePort stayed busy; using free port $free instead.');
+        _activePort = free;
       }
     }
 
@@ -760,7 +800,7 @@ class PocketBaseManager {
       // Build command with custom http port, migrations, and hooks directories
       final args = [
         'serve',
-        '--http=127.0.0.1:$_defaultPort',
+        '--http=127.0.0.1:$_activePort',
         '--migrationsDir=$_migrationsDir',
         '--dir=$_dataDir',
       ];
@@ -818,9 +858,17 @@ class PocketBaseManager {
         _weStartedServer = true; // Mark that we started it
         _watchdogRestartAttempts = 0;
         _startWatchdog();
+        // Record the port we actually bound so the Flutter client and the
+        // Settings engine (a separate isolate) connect to the same server.
+        try {
+          final portFile = File(path.join(path.dirname(_dataDir!), '.pb_port'));
+          await portFile.writeAsString(_activePort);
+        } catch (e) {
+          print('⚠️ Could not persist PocketBase port: $e');
+        }
         print('✅ PocketBase server started successfully');
-        print('   Admin UI: http://127.0.0.1:$_defaultPort/_/');
-        print('   API: http://127.0.0.1:$_defaultPort/api/');
+        print('   Admin UI: http://127.0.0.1:$_activePort/_/');
+        print('   API: http://127.0.0.1:$_activePort/api/');
         return true;
       } else {
         print('❌ PocketBase server failed to start after 5 seconds');
@@ -936,7 +984,7 @@ class PocketBaseManager {
 
   /// Local port the embedded server listens on. Used by the health probe in
   /// main.dart so it does not have to duplicate the port constant.
-  String get port => _defaultPort;
+  String get port => _activePort;
 
   /// Get the PocketBase binary path (if found)
   String? get pocketBasePath => _pocketBasePath;

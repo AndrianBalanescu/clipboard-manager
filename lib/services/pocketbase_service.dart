@@ -76,6 +76,27 @@ class PocketBaseService {
     if (_initialized) return;
 
     _baseUrl = url ?? _defaultUrl;
+
+    // If the manager had to move off the preferred port (another PocketBase
+    // already listened on :8099), it records the port it bound. Read it so the
+    // client talks to OUR server instead of a stranger's database.
+    if (url == null && Platform.environment['PB_URL'] == null && dataDir != null) {
+      try {
+        // dataDir is <appSupport>/db/pb_data; the manager writes the chosen
+        // port next to it at <appSupport>/db/.pb_port.
+        final portFile = File(path.join(path.dirname(dataDir), '.pb_port'));
+        if (await portFile.exists()) {
+          final savedPort = (await portFile.readAsString()).trim();
+          if (savedPort.isNotEmpty) {
+            _baseUrl = 'http://127.0.0.1:$savedPort';
+          }
+        }
+      } catch (e) {
+        DiagnosticsService.instance
+            .warn('pocketbase', 'Could not read persisted port', error: e);
+      }
+    }
+
     _pb = PocketBase(_baseUrl);
     // A new client has no realtime hook yet; re-install it on first subscribe.
     _disconnectHookInstalled = false;
