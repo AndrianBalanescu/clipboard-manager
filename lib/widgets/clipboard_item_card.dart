@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../models/clipboard_item.dart';
 import '../providers/clipboard_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/view_provider.dart';
 import '../utils/theme.dart';
 import 'tag_creation_dialog.dart';
 import 'smart_content_preview.dart';
@@ -136,6 +137,13 @@ class ClipboardItemCard extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final dateFormat = DateFormat('MMM dd HH:mm');
     final content = item.displayContent;
+    // ViewProvider is available in the app (main & settings engines); fall
+    // back to the default 100px preview when the card is hosted standalone
+    // (e.g. isolated widget tests).
+    final ViewProvider? view = context.watch<ViewProvider?>();
+    final cardHeight = view?.cardHeight ?? 100;
+    final previewHeight = cardHeight.toDouble();
+    final listMaxHeight = cardHeight * 3.0;
 
     final aiTags = _getAiTags();
     final rating = _getRating();
@@ -166,7 +174,7 @@ class ClipboardItemCard extends StatelessWidget {
             child: isGridView
               ? (hasImage && imageUrl != null
                   ? SizedBox(
-                      height: 100,
+                      height: previewHeight,
                       child: _ImagePreview(
                         imageUrl: imageUrl!,
                         isDark: isDark,
@@ -174,7 +182,7 @@ class ClipboardItemCard extends StatelessWidget {
                       ),
                     )
                   : SizedBox(
-                      height: 100,
+                      height: previewHeight,
                       child: ClipRect(
                         child: SmartContentPreview(
                           content: content,
@@ -188,9 +196,9 @@ class ClipboardItemCard extends StatelessWidget {
               : (hasImage && imageUrl != null
                   ? _ImagePreview(imageUrl: imageUrl!, isDark: isDark)
                   : Container(
-                      constraints: const BoxConstraints(
+                      constraints: BoxConstraints(
                         minHeight: 40,
-                        maxHeight: 300,
+                        maxHeight: listMaxHeight,
                       ),
                       child: ClipRect(
                         child: SmartContentPreview(
@@ -222,6 +230,9 @@ class ClipboardItemCard extends StatelessWidget {
                   copyCount: item.copiedAt.length,
                   ratingColor: _getRatingColor(rating),
                   isDark: isDark,
+                  onTagTap: (tag) => clipboardProvider
+                      .setFilterAiTag(clipboardProvider.filterAiTag == tag ? null : tag),
+                  activeAiTag: clipboardProvider.filterAiTag,
                 ),
               ),
             ),
@@ -368,6 +379,8 @@ class _MetadataRow extends StatelessWidget {
   final List<String> copiedAt;
   final Color ratingColor;
   final bool isDark;
+  final ValueChanged<String>? onTagTap;
+  final String? activeAiTag;
 
   const _MetadataRow({
     required this.aiTags,
@@ -377,6 +390,8 @@ class _MetadataRow extends StatelessWidget {
     required this.copiedAt,
     required this.ratingColor,
     required this.isDark,
+    this.onTagTap,
+    this.activeAiTag,
   });
 
   String _buildCopiedAtTooltip() {
@@ -414,45 +429,51 @@ class _MetadataRow extends StatelessWidget {
           // AI Tags with tooltip
           if (aiTags.isNotEmpty)
             _ConstrainedTooltip(
-              message: aiTags.join(', '),
+              message: activeAiTag != null
+                  ? 'Tag filter active: $activeAiTag (tap a chip to clear)'
+                  : 'Filter by tag:\n${aiTags.join(', ')}',
               maxWidth: 200,
               waitDuration: const Duration(milliseconds: 500),
               preferBelow: false,
               child: Row(
                 children: [
-                  ...aiTags.take(3).map(
-                        (tag) => Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
+                  ...aiTags.take(3).map((tag) {
+                    final selected = activeAiTag == tag;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: GestureDetector(
+                        onTap: onTagTap == null ? null : () => onTagTap!(tag),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppTheme.primaryColor.withValues(
+                              alpha: selected ? 0.4 : 0.15,
                             ),
-                            decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
                               color: AppTheme.primaryColor.withValues(
-                                alpha: 0.15,
+                                alpha: selected ? 1.0 : 0.3,
                               ),
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(
-                                color: AppTheme.primaryColor.withValues(
-                                  alpha: 0.3,
-                                ),
-                                width: 0.5,
-                              ),
+                              width: selected ? 1 : 0.5,
                             ),
-                            child: Text(
-                              tag.length > 12
-                                  ? '${tag.substring(0, 12)}...'
-                                  : tag,
-                              style: const TextStyle(
-                                fontSize: 9,
-                                color: AppTheme.primaryColor,
-                                fontWeight: FontWeight.w600,
-                              ),
+                          ),
+                          child: Text(
+                            tag.length > 12
+                                ? '${tag.substring(0, 12)}...'
+                                : tag,
+                            style: const TextStyle(
+                              fontSize: 9,
+                              color: AppTheme.primaryColor,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
                       ),
+                    );
+                  }),
                   if (aiTags.length > 3)
                     Padding(
                       padding: const EdgeInsets.only(right: 4),

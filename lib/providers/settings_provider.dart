@@ -75,6 +75,10 @@ class SettingsProvider with ChangeNotifier {
   /// fails (network error, model unavailable, rate limit). Empty = disabled.
   String _fallbackModel = '';
 
+  /// Reasoning effort for chat completions: off | low | medium | high.
+  /// Default "low" keeps reasoning-capable models from burning tokens.
+  String _reasoningEffort = 'low';
+
   // Category-specific overrides
   String _aiSystemPrompt = '';
   String _aiCodeModel = '';
@@ -199,6 +203,7 @@ class SettingsProvider with ChangeNotifier {
   String get openRouterApiKey => _aiApiKey;
   String get selectedModel => _selectedModel;
   String get fallbackModel => _fallbackModel;
+  String get reasoningEffort => _reasoningEffort;
 
   String get aiSystemPrompt => _aiSystemPrompt;
   String get aiCodeModel => _aiCodeModel;
@@ -321,6 +326,11 @@ class SettingsProvider with ChangeNotifier {
               ? settings['ai_model'] as String
               : AIConstants.defaultModel;
       _fallbackModel = (settings['ai_fallback_model'] as String?)?.trim() ?? '';
+      final effort = (settings['ai_reasoning_effort'] as String?)?.trim().toLowerCase();
+      _reasoningEffort =
+          (effort == 'off' || effort == 'low' || effort == 'medium' || effort == 'high')
+              ? effort!
+              : 'low';
       // Self-heal: persist the resolved default so hooks (which read the DB
       // directly and fall back to gpt-4o-mini) see the same model as the UI.
       if ((settings['ai_model'] as String?)?.trim().isEmpty == true) {
@@ -512,6 +522,23 @@ class SettingsProvider with ChangeNotifier {
     try {
       await _pocketBaseService.updateAppSetting('ai_fallback_model', modelId);
       _fallbackModel = modelId;
+      notifyListeners();
+    } catch (e) {
+      _error = e.toString();
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Set reasoning effort for chat completions: off | low | medium | high.
+  Future<void> setReasoningEffort(String effort) async {
+    final normalized = effort.trim().toLowerCase();
+    final value = (normalized == 'off' || normalized == 'low' || normalized == 'medium' || normalized == 'high')
+        ? normalized
+        : 'low';
+    try {
+      await _pocketBaseService.updateAppSetting('ai_reasoning_effort', value);
+      _reasoningEffort = value;
       notifyListeners();
     } catch (e) {
       _error = e.toString();

@@ -8,6 +8,7 @@ import '../providers/settings_provider.dart';
 import '../services/pocketbase_service.dart';
 import '../utils/theme.dart';
 import 'compact_switch.dart';
+import 'model_picker.dart';
 
 /// AI history backfill + vision opt-in settings card for the AI pane.
 ///
@@ -27,7 +28,19 @@ import 'compact_switch.dart';
 /// (numbers) and `running` / `cancelling` (bools). `message`, `note` or
 /// `last_error` are shown verbatim when present.
 class AiHistorySettings extends StatefulWidget {
-  const AiHistorySettings({super.key});
+  const AiHistorySettings({
+    super.key,
+    this.showBackfill = true,
+    this.showVision = true,
+    this.compactVision = false,
+  });
+
+  final bool showBackfill;
+  final bool showVision;
+
+  /// Compact two-column layout used when the card sits under the main model
+  /// configuration instead of standing alone.
+  final bool compactVision;
 
   @override
   State<AiHistorySettings> createState() => _AiHistorySettingsState();
@@ -40,6 +53,7 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
   // the raw ai_base_url record may be stale under preset providers.
   static const _visionEnabledKey = 'ai_vision_enabled';
   static const _visionModelKey = 'ai_vision_model';
+  static const _visionPromptKey = 'ai_image_prompt';
 
   static const _pollInterval = Duration(seconds: 3);
   static const _maxConsecutivePollErrors = 4;
@@ -48,6 +62,7 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
 
   // ── Backfill status state ──
   _BackfillStatus? _status;
+  _AiCoverage? _coverage;
   bool _loadingStatus = false;
   bool _starting = false;
   bool _cancelling = false;
@@ -59,10 +74,12 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
 
   // ── Vision settings state ──
   final _visionModelController = TextEditingController();
+  final _visionPromptController = TextEditingController();
   bool _loadingVision = true;
   bool _savingVision = false;
   bool? _visionEnabledSaved;
   String? _visionModelSaved;
+  String? _visionPromptSaved;
   bool _visionDraftEnabled = false; // toggle edits the draft until Save
   String? _visionMessage; // save result banner
   bool? _visionOk;
@@ -73,8 +90,8 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
     // read() (listen:false) is safe inside initState; the settings window
     // engine provides the shared service (main.dart MultiProvider).
     _pb = context.read<PocketBaseService>();
-    unawaited(_refreshStatus());
-    unawaited(_loadVision());
+    if (widget.showBackfill) unawaited(_refreshStatus());
+    if (widget.showVision) unawaited(_loadVision());
   }
 
   @override
@@ -82,6 +99,7 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
     _pollTimer?.cancel();
     _pollTimer = null;
     _visionModelController.dispose();
+    _visionPromptController.dispose();
     super.dispose();
   }
 
@@ -104,6 +122,7 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
         _consecutivePollErrors = 0;
       });
       _syncPolling(_status?.running ?? false);
+      unawaited(_refreshCoverage());
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -111,6 +130,18 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
         _statusError = _describeRouteError(e);
       });
       // No polling without a successful read; Refresh tries again manually.
+    }
+  }
+
+  /// Whole-history coverage. Independent of the backfill job; a failure here
+  /// must never break the status card.
+  Future<void> _refreshCoverage() async {
+    try {
+      final data = await _pb.getAiAnalysisCoverage();
+      if (!mounted) return;
+      setState(() => _coverage = _AiCoverage.fromMap(data));
+    } catch (_) {
+      // Coverage is supplementary; keep the last good value silently.
     }
   }
 
@@ -310,10 +341,13 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
   Future<void> _loadVision() async {
     try {
       final records = await _pb.client.collection('app_settings').getFullList(
-            filter: 'key = "$_visionEnabledKey" || key = "$_visionModelKey"',
+            filter: 'key = "$_visionEnabledKey" || key = "$_visionModelKey" || '
+                'key = "$_visionPromptKey" || key = "ai_image_model"',
           );
       bool? enabled;
       String? model;
+      String? prompt;
+      String? legacyImageModel;
       for (final record in records) {
         final key = record.get<String>('key');
         final value = record.get<dynamic>('value');
@@ -321,16 +355,27 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
           enabled = _statusBool(value);
         } else if (key == _visionModelKey) {
           model = _statusString(value);
+        } else if (key == _visionPromptKey) {
+          prompt = _statusString(value);
+        } else if (key == 'ai_image_model') {
+          legacyImageModel = _statusString(value);
         }
       }
       if (!mounted) return;
       setState(() {
         _visionEnabledSaved = enabled ?? false;
-        _visionModelSaved = model ?? '';
+        // Legacy installs stored the image model under ai_image_model; the
+        // server falls back to it, so surface the same value here instead of
+        // showing an empty field.
+        _visionModelSaved = (model != null && model.isNotEmpty)
+            ? model
+            : (legacyImageModel ?? '');
+        _visionPromptSaved = prompt ?? '';
         // Seed the draft only on first load — never clobber in-progress edits.
         if (_loadingVision) {
           _visionDraftEnabled = _visionEnabledSaved ?? false;
           _visionModelController.text = _visionModelSaved ?? '';
+          _visionPromptController.text = _visionPromptSaved ?? '';
         }
         _loadingVision = false;
         // A successful (re)load clears the "could not load" banner.
@@ -353,26 +398,14 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
   bool get _visionDirty {
     if (_visionEnabledSaved == null) return false;
     return _visionDraftEnabled != (_visionEnabledSaved ?? false) ||
-        _visionModelController.text.trim() != (_visionModelSaved ?? '');
+        _visionModelController.text.trim() != (_visionModelSaved ?? '') ||
+        _visionPromptController.text.trim() != (_visionPromptSaved ?? '');
   }
 
   Future<void> _saveVision() async {
     if (_savingVision || _loadingVision || !mounted) return;
     final enabled = _visionDraftEnabled;
     final model = _visionModelController.text.trim();
-
-    // Guardrail: no hardcoded default model — enabling vision requires an
-    // explicit, endpoint-appropriate model ID.
-    if (enabled && model.isEmpty) {
-      setState(() {
-        _visionOk = false;
-        _visionMessage =
-            'Vision is enabled but no model ID is set. Enter the '
-            'vision-capable model served by your configured endpoint, or '
-            'turn the opt-in off.';
-      });
-      return;
-    }
 
     setState(() {
       _savingVision = true;
@@ -382,18 +415,22 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
     try {
       // Write order matters: when enabling, the model lands first so there
       // is no window where an enabled flag points at an empty/old model.
+      final prompt = _visionPromptController.text.trim();
       if (enabled) {
         await _pb.updateAppSetting(_visionModelKey, model);
+        await _pb.updateAppSetting(_visionPromptKey, prompt);
         await _pb.updateAppSetting(_visionEnabledKey, enabled);
       } else {
         await _pb.updateAppSetting(_visionEnabledKey, enabled);
         await _pb.updateAppSetting(_visionModelKey, model);
+        await _pb.updateAppSetting(_visionPromptKey, prompt);
       }
       if (!mounted) return;
       setState(() {
         _savingVision = false;
         _visionEnabledSaved = enabled;
         _visionModelSaved = model;
+        _visionPromptSaved = prompt;
         _visionOk = true;
         _visionMessage = 'Vision settings saved.';
       });
@@ -408,10 +445,18 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
     }
   }
 
+  String _primaryModelHint(SettingsProvider settings) {
+    final primary = settings.selectedModel.trim();
+    return primary.isEmpty
+        ? 'Same as primary model'
+        : 'Same as primary model ($primary)';
+  }
+
   void _discardVisionEdits() {
     setState(() {
       _visionDraftEnabled = _visionEnabledSaved ?? false;
       _visionModelController.text = _visionModelSaved ?? '';
+      _visionPromptController.text = _visionPromptSaved ?? '';
       _visionMessage = null;
       _visionOk = null;
     });
@@ -461,6 +506,7 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (widget.showBackfill)
         _section(
           context,
           title: 'History backfill',
@@ -491,12 +537,14 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
             ],
           ],
         ),
-        const SizedBox(height: 16),
-        _section(
-          context,
-          title: 'Vision (opt-in)',
-          children: _visionSectionChildren(),
-        ),
+        if (widget.showBackfill && widget.showVision)
+          const SizedBox(height: 16),
+        if (widget.showVision)
+          _section(
+            context,
+            title: 'Vision (opt-in)',
+            children: _visionSectionChildren(),
+          ),
       ],
     );
   }
@@ -564,6 +612,16 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
             ),
           ],
         ),
+        if (_coverage != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            'History coverage: ${_coverage!.analyzed} of ${_coverage!.total} '
+            'analyzed · ${_coverage!.pending} pending'
+            '${_coverage!.truncated ? ' (scan capped)' : ''}',
+            style: const TextStyle(
+                fontSize: 11.5, color: AppTheme.textSecondary),
+          ),
+        ],
         // Any counter reported? Inline the whole test (not an intermediate
         // boolean variable) so `status` promotes inside this branch.
         if (status != null &&
@@ -792,15 +850,48 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
         ],
       ),
       const SizedBox(height: 10),
+      const Text('Vision model',
+          style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: AppTheme.textPrimary)),
+      const SizedBox(height: 4),
+      const Text(
+        'Pick a vision-capable model, or leave empty to reuse the primary '
+        'text model configured above (most modern models see images).',
+        style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+      ),
+      const SizedBox(height: 6),
+      Consumer<SettingsProvider>(
+        builder: (context, settings, _) {
+          return ModelPickerField(
+            settings: settings,
+            value: _visionModelController.text.trim(),
+            hint: _primaryModelHint(settings),
+            allowClear: true,
+            showTest: true,
+            onChanged: (id) {
+              setState(() {
+                _visionModelController.text = id;
+                _visionMessage = null;
+                _visionOk = null;
+              });
+            },
+          );
+        },
+      ),
+      const SizedBox(height: 10),
       TextField(
-        controller: _visionModelController,
-        enabled: !_savingVision && _visionEnabledSaved != null,
-        style: const TextStyle(fontSize: 12.5, fontFamily: 'monospace'),
+        controller: _visionPromptController,
+        enabled: !_savingVision,
+        maxLines: 2,
+        minLines: 1,
+        style: const TextStyle(fontSize: 12),
         decoration: const InputDecoration(
           isDense: true,
-          labelText: 'Vision model ID',
+          labelText: 'Vision prompt (optional)',
           labelStyle: TextStyle(fontSize: 11.5),
-          hintText: 'Model ID on the same endpoint as the text config',
+          hintText: 'e.g. Describe what is in this screenshot.',
           hintStyle: TextStyle(fontSize: 10.5),
           contentPadding:
               EdgeInsets.symmetric(horizontal: 10, vertical: 10),
@@ -815,13 +906,9 @@ class _AiHistorySettingsState extends State<AiHistorySettings> {
           label: const Text('Retry load'),
         ),
       const Text(
-        '• The vision model runs on the same endpoint and API key as your '
-        'text configuration above — the app never auto-switches providers.\n'
-        '• The ID is sent as-is; make sure it is vision-capable on that '
-        'endpoint (no default is assumed).\n'
-        '• When opt-in is on, the vision model ID above takes precedence '
-        'for image-pixel requests; the stored image model override is '
-        'never overwritten.\n'
+        '• Vision runs on the same endpoint and API key as your text '
+        'configuration above — the app never auto-switches providers.\n'
+        '• If no vision model is picked, the primary model is used.\n'
         '• Server-supported formats (e.g. png/jpeg): images that are '
         'oversized or unsupported for the endpoint are skipped.',
         style: TextStyle(
@@ -1072,4 +1159,29 @@ String _statusString(dynamic v) {
   if (v == null) return '';
   if (v is String) return v.trim();
   return '$v';
+}
+
+
+class _AiCoverage {
+  const _AiCoverage({
+    required this.total,
+    required this.analyzed,
+    required this.pending,
+    required this.truncated,
+  });
+
+  final int total;
+  final int analyzed;
+  final int pending;
+  final bool truncated;
+
+  factory _AiCoverage.fromMap(Map<String, dynamic> data) {
+    int asInt(Object? value) => value is num ? value.toInt() : 0;
+    return _AiCoverage(
+      total: asInt(data['total']),
+      analyzed: asInt(data['analyzed']),
+      pending: asInt(data['pending']),
+      truncated: data['truncated'] == true,
+    );
+  }
 }

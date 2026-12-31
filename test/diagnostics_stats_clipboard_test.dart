@@ -13,6 +13,17 @@ class _FakePb extends PocketBaseService {
   Future<void> initialize({String? url, String? dataDir}) async {}
 
   @override
+  Future<Map<String, int>> getSidebarStats({
+    String? favoritesTagId,
+  }) async =>
+      {
+        'total': 1001,
+        'copies': 2345,
+        'favorites': 12,
+        'aiAnalyzed': 900,
+      };
+
+  @override
   Future<Map<String, dynamic>> getAppSettings() async => {
         'ai_enabled': false,
         'history_limit': 500,
@@ -102,12 +113,12 @@ void main() {
     await tester.tap(find.text('Stats'));
     await tester.pumpAndSettle();
 
-    // Clipboard group header and cards.
+    // Clipboard group header and cards use database-wide totals, not loaded page.
     expect(find.text('CLIPBOARD'), findsOneWidget);
-    expect(_cardValue(tester, 'Clips'), 3);
-    expect(_cardValue(tester, 'Copy events'), 4);
-    expect(_cardValue(tester, 'Favorites'), 1);
-    expect(_cardValue(tester, 'AI analyzed'), 2);
+    expect(_cardValue(tester, 'Clips'), 1001);
+    expect(_cardValue(tester, 'Copy events'), 2345);
+    expect(_cardValue(tester, 'Favorites'), 12);
+    expect(_cardValue(tester, 'AI analyzed'), 900);
 
     // Content-type breakdown is present for the seeded clips.
     expect(find.text('Content types'), findsOneWidget);

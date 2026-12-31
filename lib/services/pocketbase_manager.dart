@@ -4,7 +4,6 @@ import 'dart:math';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
-import 'package:intl/intl.dart';
 
 /// Manages the PocketBase server process lifecycle
 /// Handles starting, stopping, and checking if PocketBase is running
@@ -26,16 +25,24 @@ class PocketBaseManager {
   String? _migrationsDir;
   String? _hooksDir;
 
-  /// Check if PocketBase server is already running on the default port
+  /// Check if PocketBase server is already running on the default port.
+  ///
+  /// The probe socket must be `destroy()`ed, not `close()`d: on macOS a
+  /// closed-but-lingering Dart socket keeps its fd occupied, and this runs on
+  /// the 30s watchdog + 45s health loop. Leaked fds hit the 256 launchd
+  /// default and the app starts failing every request with
+  /// "Too many open files (errno = 24)".
   Future<bool> isServerRunning({String? port}) async {
     final checkPort = port ?? _defaultPort;
+    Socket? socket;
     try {
-      final socket = await Socket.connect('127.0.0.1', int.parse(checkPort),
+      socket = await Socket.connect('127.0.0.1', int.parse(checkPort),
           timeout: const Duration(seconds: 1));
-      await socket.close();
       return true;
     } catch (e) {
       return false;
+    } finally {
+      socket?.destroy();
     }
   }
 
@@ -283,8 +290,13 @@ class PocketBaseManager {
     return null;
   }
 
-  /// Copy directory recursively
-  Future<void> _copyDirectory(Directory source, Directory destination) async {
+  /// Copy directory recursively, skipping any top-level entry whose basename
+  /// is in [excludeBasenames].
+  Future<void> _copyDirectory(
+    Directory source,
+    Directory destination, {
+    Set<String>? excludeBasenames,
+  }) async {
     if (!await source.exists()) {
       return;
     }
@@ -296,7 +308,11 @@ class PocketBaseManager {
     // abort startup with an unhandled exception.
     try {
       await for (final entity in source.list(recursive: false)) {
-        final target = path.join(destination.path, path.basename(entity.path));
+        final name = path.basename(entity.path);
+        if (excludeBasenames != null && excludeBasenames.contains(name)) {
+          continue;
+        }
+        final target = path.join(destination.path, name);
         try {
           if (entity is Directory) {
             await _copyDirectory(entity, Directory(target));
@@ -495,7 +511,10 @@ class PocketBaseManager {
       // did. Timing out leaves the app with a fresh database instead of hanging.
       var migrated = true;
       await _copyDirectory(
-              legacyData, Directory(path.join(newAppDataDir, 'pb_data')))
+        legacyData,
+        Directory(path.join(newAppDataDir, 'pb_data')),
+        excludeBasenames: const {'backups'},
+      )
           .timeout(timeoutOverride ?? legacyMigrationTimeout, onTimeout: () {
         migrated = false;
         print('⚠️ Legacy database migration timed out; continuing with the new '
@@ -588,68 +607,14 @@ class PocketBaseManager {
       print('📦 Found sibling database at ${siblingData.path}; adopting it '
           'into ${Directory(currentAppDataDir).path}...');
       await _copyDirectory(
-          siblingData, Directory(path.join(currentAppDataDir, 'pb_data')));
+        siblingData,
+        Directory(path.join(currentAppDataDir, 'pb_data')),
+        excludeBasenames: const {'backups'},
+      );
       print('✅ Sibling database adopted — history restored.');
       return true;
     } catch (e) {
       print('⚠️ Could not adopt sibling database (continuing): $e');
-      return false;
-    }
-  }
-
-  /// Daily automatic backup of the live PocketBase `pb_data` directory.
-  ///
-  /// Copies `data.db` (plus WAL/SHM sidecars and `storage/`) into
-  /// `<dataDir>/backups/pb_backup_<yyyy-MM-dd>/` keeping at most
-  /// [maxDailyBackups] dated folders. Runs at most once per calendar day —
-  /// the marker file records the last successful backup date. A user who
-  /// loses the live database (crash, bad migration, manual slip) can always
-  /// restore by copying the newest `pb_backup_*` folder back over `pb_data`.
-  static const int maxDailyBackups = 7;
-
-  Future<bool> backupDataDir({String? backupRootOverride}) async {
-    try {
-      if (_dataDir == null) return false;
-      final src = Directory(_dataDir!);
-      if (!await src.exists()) return false;
-
-      final backupRoot =
-          Directory(backupRootOverride ?? path.join(_dataDir!, 'backups'));
-      await backupRoot.create(recursive: true);
-
-      final stamp = DateFormat('yyyy-MM-dd').format(DateTime.now());
-      final marker = File(path.join(backupRoot.path, '.last_backup_date'));
-      if (await marker.exists() &&
-          (await marker.readAsString()).trim() == stamp) {
-        return false; // already backed up today
-      }
-
-      final dest = Directory(path.join(backupRoot.path, 'pb_backup_$stamp'));
-      if (await dest.exists()) {
-        await dest.delete(recursive: true);
-      }
-      await _copyDirectory(src, dest);
-
-      // Prune old dated folders, keep the newest [maxDailyBackups].
-      final entries = (await backupRoot.list().toList())
-          .whereType<Directory>()
-          .where((d) => path.basename(d.path).startsWith('pb_backup_'))
-          .toList()
-        ..sort((a, b) => path.basename(a.path).compareTo(
-              path.basename(b.path),
-            ));
-      while (entries.length > maxDailyBackups) {
-        try {
-          await entries.first.delete(recursive: true);
-        } catch (_) {}
-        entries.removeAt(0);
-      }
-
-      await marker.writeAsString(stamp);
-      print('💾 Daily pb_data backup saved: ${dest.path}');
-      return true;
-    } catch (e) {
-      print('⚠️ Daily backup failed (continuing): $e');
       return false;
     }
   }
@@ -856,9 +821,6 @@ class PocketBaseManager {
         print('✅ PocketBase server started successfully');
         print('   Admin UI: http://127.0.0.1:$_defaultPort/_/');
         print('   API: http://127.0.0.1:$_defaultPort/api/');
-        // Daily safety net: snapshot pb_data once per calendar day (best-effort,
-        // must never block or fail startup).
-        unawaited(backupDataDir());
         return true;
       } else {
         print('❌ PocketBase server failed to start after 5 seconds');

@@ -10,6 +10,7 @@ class ViewProvider with ChangeNotifier {
       MethodChannel('clipboard_app/shortcuts');
   static const String _prefsKeyViewMode = 'view_mode';
   static const String _prefsKeyGridColumns = 'grid_columns';
+  static const String _prefsKeyCardHeight = 'card_height';
   static const String _prefsKeyPasteStackOrder = 'paste_stack_order';
   static const String _prefsKeyActiveWorkspace = 'active_workspace';
   static const String _prefsKeyIsPinned = 'is_pinned';
@@ -18,7 +19,7 @@ class ViewProvider with ChangeNotifier {
 
   ViewMode _viewMode = ViewMode.grid; // Default to grid view
   int _gridColumns = 3;
-  String? _selectedTagId;
+  int _cardHeight = 100; // Grid card preview height in px (60..400)
   String _pasteStackOrder = 'fifo';
   String? _activeWorkspaceId; // NP6: active workspace for clipboard isolation
   bool _isPinned = false; // Keep window open on blur & copy
@@ -37,7 +38,7 @@ class ViewProvider with ChangeNotifier {
 
   ViewMode get viewMode => _viewMode;
   int get gridColumns => _gridColumns;
-  String? get selectedTagId => _selectedTagId;
+  int get cardHeight => _cardHeight;
   String get pasteStackOrder => _pasteStackOrder; // 'fifo' or 'lifo'
   String? get activeWorkspaceId => _activeWorkspaceId;
   bool get isPinned => _isPinned;
@@ -54,6 +55,7 @@ class ViewProvider with ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     final savedMode = prefs.getString(_prefsKeyViewMode);
     final savedColumns = prefs.getInt(_prefsKeyGridColumns);
+    final savedCardHeight = prefs.getInt(_prefsKeyCardHeight);
     final savedPasteOrder = prefs.getString(_prefsKeyPasteStackOrder);
 
     if (savedMode != null && savedMode == 'grid') {
@@ -66,6 +68,14 @@ class ViewProvider with ChangeNotifier {
     if (savedColumns != null && savedColumns >= 2 && savedColumns <= 6) {
       if (!_locallyModified.contains(_prefsKeyGridColumns)) {
         _gridColumns = savedColumns;
+      }
+    }
+
+    if (savedCardHeight != null &&
+        savedCardHeight >= 60 &&
+        savedCardHeight <= 400) {
+      if (!_locallyModified.contains(_prefsKeyCardHeight)) {
+        _cardHeight = savedCardHeight;
       }
     }
 
@@ -106,6 +116,7 @@ class ViewProvider with ChangeNotifier {
     try {
       await _syncChannel.invokeMethod('notifyViewSync', <String, dynamic>{
         _prefsKeyGridColumns: _gridColumns,
+        _prefsKeyCardHeight: _cardHeight,
         _prefsKeyPasteStackOrder: _pasteStackOrder,
         _prefsKeyActiveWorkspace: _activeWorkspaceId,
         _prefsKeyIsPinned: _isPinned,
@@ -130,6 +141,15 @@ class ViewProvider with ChangeNotifier {
     final cols = data[_prefsKeyGridColumns];
     if (cols is int && cols >= 2 && cols <= 6 && cols != _gridColumns) {
       _gridColumns = cols;
+      changed = true;
+    }
+
+    final cardHeight = data[_prefsKeyCardHeight];
+    if (cardHeight is int &&
+        cardHeight >= 60 &&
+        cardHeight <= 400 &&
+        cardHeight != _cardHeight) {
+      _cardHeight = cardHeight;
       changed = true;
     }
 
@@ -267,6 +287,21 @@ class ViewProvider with ChangeNotifier {
     await _broadcastViewSync();
   }
 
+  /// Card preview height in px (grid cards use it directly; list previews
+  /// scale it ×3 so the previous 300px default stays the default).
+  Future<void> setCardHeight(int height) async {
+    if (height < 60 || height > 400) return;
+    if (_cardHeight == height) return;
+
+    _locallyModified.add(_prefsKeyCardHeight);
+    _cardHeight = height;
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_prefsKeyCardHeight, height);
+    await _broadcastViewSync();
+  }
+
   Future<void> setPasteStackOrder(String order) async {
     if (order != 'fifo' && order != 'lifo') return;
     if (_pasteStackOrder == order) return;
@@ -278,17 +313,6 @@ class ViewProvider with ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefsKeyPasteStackOrder, order);
     await _broadcastViewSync();
-  }
-
-  void setSelectedTag(String? tagId) {
-    if (_selectedTagId == tagId) return;
-    _selectedTagId = tagId;
-    notifyListeners();
-  }
-
-  void clearTagSelection() {
-    _selectedTagId = null;
-    notifyListeners();
   }
 
   /// NP6: Set the active workspace. When non-null, new clipboard items are

@@ -1,4 +1,5 @@
 import Cocoa
+import ApplicationServices
 import FlutterMacOS
 import Vision
 import ImageIO
@@ -14,7 +15,10 @@ class AppDelegate: FlutterAppDelegate {
   private var shortcutProbeCounter: UInt32 = 0
   private var registeredShortcuts: [UInt32: EventHotKeyRef] = [:]
   private var shortcutEventHandler: EventHandlerRef?
-  private var shortcutChannels: [WeakFlutterChannel] = []
+  // Strong references: a FlutterMethodChannel is deallocated unless something
+  // holds it, and the weak boxes let the only channel die — which silently
+  // killed every global hotkey ("No shortcut channel registered").
+  private var shortcutChannels: [FlutterMethodChannel] = []
   private var statusItem: NSStatusItem?
 
   /// Cross-process signal: "the user launched the app again, bring the dock up".
@@ -282,8 +286,7 @@ class AppDelegate: FlutterAppDelegate {
   /// Prunes channels whose engine was torn down (secondary windows) so
   /// broadcasts do not accumulate dead references for the life of the process.
   private func liveShortcutChannels() -> [FlutterMethodChannel] {
-    shortcutChannels.removeAll { $0.channel == nil }
-    return shortcutChannels.compactMap { $0.channel }
+    return shortcutChannels
   }
 
   private func installAppChannels(messenger: FlutterBinaryMessenger) {
@@ -296,7 +299,7 @@ class AppDelegate: FlutterAppDelegate {
       name: "clipboard_app/shortcuts",
       binaryMessenger: messenger
     )
-    shortcutChannels.append(WeakFlutterChannel(shortcutChannel))
+    shortcutChannels.append(shortcutChannel)
 
     let pasteboardChannel = FlutterMethodChannel(
       name: "clipboard_app/pasteboard",
@@ -406,6 +409,66 @@ class AppDelegate: FlutterAppDelegate {
         let payload = call.arguments as? [String: Any] ?? [:]
         for channel in self.liveShortcutChannels() {
           channel.invokeMethod("viewSyncChanged", arguments: payload)
+        }
+        result(true)
+      case "broadcastShortcutState":
+        // The main engine owns the single native registration; mirror its
+        // resolved profile/status to any open Settings window so the pane shows
+        // the real chord instead of a stale "Unavailable".
+        let payload = call.arguments as? [String: Any] ?? [:]
+        for channel in self.liveShortcutChannels() {
+          channel.invokeMethod("shortcutStateChanged", arguments: payload)
+        }
+        result(true)
+      case "broadcastShortcutProfileRequest":
+        // A Settings window asks the main engine to apply a profile live.
+        let payload = call.arguments as? [String: Any] ?? [:]
+        for channel in self.liveShortcutChannels() {
+          channel.invokeMethod("shortcutProfileRequested", arguments: payload)
+        }
+        result(true)
+      case "pasteClipboard":
+        // Quick paste means paste, not just copy: post ⌘V to whatever app is
+        // frontmost. Requires Accessibility/Input Monitoring trust; without it
+        // the clipboard is still updated and the user just presses ⌘V.
+        let trusted = AXIsProcessTrustedWithOptions(
+          ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        )
+        guard trusted else {
+          result(false)
+          return
+        }
+        // Post a well-formed ⌘ press → V down/up → ⌘ release. Sending only a
+        // V event with the command flag leaves Flutter receivers with a
+        // phantom "Meta Left pressed" state, which then swallows all typing.
+        func postFlags(_ flags: CGEventFlags, keyCode: CGKeyCode) {
+          guard let event = CGEvent(source: nil) else { return }
+          event.type = .flagsChanged
+          event.flags = flags
+          event.setIntegerValueField(.keyboardEventKeycode, value: Int64(keyCode))
+          event.post(tap: .cghidEventTap)
+        }
+        func postKey(_ keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {
+          let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down)
+          event?.flags = flags
+          event?.post(tap: .cghidEventTap)
+        }
+
+        let commandKeyCode: CGKeyCode = 55
+        postFlags(.maskCommand, keyCode: commandKeyCode)
+        usleep(10000)
+        postKey(9, down: true, flags: .maskCommand)
+        usleep(15000)
+        postKey(9, down: false, flags: .maskCommand)
+        usleep(10000)
+        postFlags([], keyCode: commandKeyCode)
+        result(true)
+      case "broadcastShortcutBindingRequest":
+        // A Settings window asks the main engine (the registration owner) to
+        // apply a recorded chord live.
+        let payload = call.arguments as? [String: Any] ?? [:]
+        for channel in self.liveShortcutChannels() {
+          channel.invokeMethod("shortcutBindingRequested", arguments: payload)
         }
         result(true)
       case "getLaunchAtLogin":
@@ -637,6 +700,7 @@ class AppDelegate: FlutterAppDelegate {
       return OSStatus(eventNotHandledErr)
     }
 
+    NSLog("CLIP-shortcutPressed: id=\(hotKeyID.id)")
     for channel in liveShortcutChannels() {
       channel.invokeMethod("shortcutPressed", arguments: [
         "id": Int(hotKeyID.id),
@@ -709,12 +773,3 @@ private final class ForegroundNotificationPresenter: NSObject,
   }
 }
 
-/// Weak box so per-engine method channels can be pruned once the engine that
-/// owned them is gone (secondary windows are created and destroyed at runtime).
-private final class WeakFlutterChannel {
-  weak var channel: FlutterMethodChannel?
-
-  init(_ channel: FlutterMethodChannel) {
-    self.channel = channel
-  }
-}

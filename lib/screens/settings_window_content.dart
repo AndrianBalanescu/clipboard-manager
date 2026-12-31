@@ -1,5 +1,7 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:hotkey_manager/hotkey_manager.dart';
 import '../widgets/ai_history_settings.dart';
 import 'package:provider/provider.dart';
 
@@ -13,7 +15,7 @@ import '../services/export_import_service.dart';
 import '../services/jev_triage_service.dart';
 import '../services/rerank_service.dart';
 import '../services/shortcut_service.dart';
-import '../services/statistics_service.dart';
+
 import '../services/vector_search_service.dart';
 import '../utils/theme.dart';
 import '../widgets/compact_switch.dart';
@@ -288,6 +290,52 @@ class _GeneralPane extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      const Text('Card Preview Height',
+                          style: TextStyle(
+                              fontSize: 13, fontWeight: FontWeight.w500)),
+                      Text('${vp.cardHeight}px preview',
+                          style: const TextStyle(
+                              fontSize: 11.5, color: AppTheme.textSecondary)),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Shorter cards',
+                  icon: const Icon(Icons.remove_circle_outline, size: 20),
+                  onPressed: vp.cardHeight > 60
+                      ? () => vp.setCardHeight(vp.cardHeight - 20)
+                      : null,
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? AppTheme.surfaceElevatedDark
+                        : AppTheme.borderLight,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text('${vp.cardHeight}px',
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                ),
+                IconButton(
+                  tooltip: 'Taller cards',
+                  icon: const Icon(Icons.add_circle_outline, size: 20),
+                  onPressed: vp.cardHeight < 400
+                      ? () => vp.setCardHeight(vp.cardHeight + 20)
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       const Text('Grid Columns',
                           style: TextStyle(
                               fontSize: 13, fontWeight: FontWeight.w500)),
@@ -492,8 +540,6 @@ class _AIPaneState extends State<_AIPane> {
   // Category overrides
   final _codeModelController = TextEditingController();
   final _codePromptController = TextEditingController();
-  final _imageModelController = TextEditingController();
-  final _imagePromptController = TextEditingController();
   final _urlModelController = TextEditingController();
   final _urlPromptController = TextEditingController();
   final _systemPromptController = TextEditingController();
@@ -541,8 +587,6 @@ class _AIPaneState extends State<_AIPane> {
     _baseUrlController.dispose();
     _codeModelController.dispose();
     _codePromptController.dispose();
-    _imageModelController.dispose();
-    _imagePromptController.dispose();
     _urlModelController.dispose();
     _urlPromptController.dispose();
     _systemPromptController.dispose();
@@ -564,8 +608,6 @@ class _AIPaneState extends State<_AIPane> {
     _baseUrlController.text = s.effectiveBaseUrl;
     _codeModelController.text = s.aiCodeModel;
     _codePromptController.text = s.aiCodePrompt;
-    _imageModelController.text = s.aiImageModel;
-    _imagePromptController.text = s.aiImagePrompt;
     _urlModelController.text = s.aiUrlModel;
     _urlPromptController.text = s.aiUrlPrompt;
     _systemPromptController.text = s.aiSystemPrompt;
@@ -858,7 +900,7 @@ class _AIPaneState extends State<_AIPane> {
 
         const SizedBox(height: 16),
 
-        const AiHistorySettings(),
+        const AiHistorySettings(showVision: false),
         const SizedBox(height: 16),
 
         // ── Discovered AI Servers & Agents ──
@@ -1380,6 +1422,40 @@ class _AIPaneState extends State<_AIPane> {
                   ),
                 ],
 
+                const SizedBox(height: 12),
+                const Text("Reasoning Effort",
+                    style: TextStyle(
+                        fontSize: 11.5, color: AppTheme.textSecondary)),
+                const SizedBox(height: 6),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                        value: 'off',
+                        label: Text('Off', style: TextStyle(fontSize: 11))),
+                    ButtonSegment(
+                        value: 'low',
+                        label: Text('Low', style: TextStyle(fontSize: 11))),
+                    ButtonSegment(
+                        value: 'medium',
+                        label: Text('Medium', style: TextStyle(fontSize: 11))),
+                    ButtonSegment(
+                        value: 'high',
+                        label: Text('High', style: TextStyle(fontSize: 11))),
+                  ],
+                  selected: {settings.reasoningEffort},
+                  onSelectionChanged: (selection) async {
+                    if (selection.isEmpty) return;
+                    final messenger = ScaffoldMessenger.of(context);
+                    try {
+                      await settings.setReasoningEffort(selection.first);
+                    } catch (e) {
+                      messenger.showSnackBar(SnackBar(
+                          content: Text("Failed to save reasoning effort: $e"),
+                          backgroundColor: Colors.red));
+                    }
+                  },
+                ),
+
                 const SizedBox(height: 10),
                 Row(
                   children: [
@@ -1421,6 +1497,12 @@ class _AIPaneState extends State<_AIPane> {
             ),
           ),
         ]),
+
+        const SizedBox(height: 16),
+
+        // Vision lives directly under the main model configuration: same
+        // endpoint/key, only the model differs.
+        const AiHistorySettings(showBackfill: false, compactVision: true),
 
         const SizedBox(height: 16),
 
@@ -1474,34 +1556,6 @@ class _AIPaneState extends State<_AIPane> {
                         ),
                         const Divider(height: 20),
 
-                        // Image override
-                        const Text("Images & Vision",
-                            style: TextStyle(
-                                fontSize: 12, fontWeight: FontWeight.w600)),
-                        const SizedBox(height: 4),
-                        TextField(
-                          controller: _imageModelController,
-                          style: const TextStyle(fontSize: 11.5),
-                          decoration: const InputDecoration(
-                            labelText:
-                                "Vision Model Override (e.g. llava, gpt-4o-mini)",
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: _imagePromptController,
-                          maxLines: 2,
-                          style: const TextStyle(fontSize: 11.5),
-                          decoration: const InputDecoration(
-                            labelText: "Vision Prompt Override for Images",
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                        const Divider(height: 20),
-
                         // URL override
                         const Text("URLs & Web Links",
                             style: TextStyle(
@@ -1547,9 +1601,6 @@ class _AIPaneState extends State<_AIPane> {
                                       _systemPromptController.text.trim(),
                                   codeModel: _codeModelController.text.trim(),
                                   codePrompt: _codePromptController.text.trim(),
-                                  imageModel: _imageModelController.text.trim(),
-                                  imagePrompt:
-                                      _imagePromptController.text.trim(),
                                   urlModel: _urlModelController.text.trim(),
                                   urlPrompt: _urlPromptController.text.trim(),
                                 );
@@ -2399,67 +2450,98 @@ class _DataPaneState extends State<_DataPane> {
 /// Lives in the sidebar rather than a pane footer so the numbers stay on screen
 /// while switching panes. Values describe the history currently held in memory
 /// (bounded by the in-memory history limit), not all-time totals.
-class _SidebarStats extends StatelessWidget {
+class _SidebarStats extends StatefulWidget {
   const _SidebarStats();
+
+  @override
+  State<_SidebarStats> createState() => _SidebarStatsState();
+}
+
+class _SidebarStatsState extends State<_SidebarStats> {
+  late Future<Map<String, int>> _stats;
+  String? _lastFavoritesTagId;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  void _load() {
+    final cp = context.read<ClipboardProvider>();
+    _lastFavoritesTagId = cp.favoritesTagId;
+    _stats = cp.pocketBaseService.getSidebarStats(
+      favoritesTagId: cp.favoritesTagId,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final cp = context.watch<ClipboardProvider>();
-    final stats = StatisticsService(
-      items: cp.items,
-      tags: cp.tags.map((tag) => tag.name).toList(),
-    );
+    if (_lastFavoritesTagId != cp.favoritesTagId) {
+      _lastFavoritesTagId = cp.favoritesTagId;
+      _stats = cp.pocketBaseService.getSidebarStats(
+        favoritesTagId: cp.favoritesTagId,
+      );
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Tooltip(
-            message: 'Counts describe the history currently kept in memory, '
-                'not all-time totals. Raise the history limit to cover more.',
-            child: Text(
-              'STATISTICS',
-              style: TextStyle(
-                fontSize: 9.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.6,
-                color: AppTheme.textSecondary,
+    return FutureBuilder<Map<String, int>>(
+      future: _stats,
+      builder: (context, snapshot) {
+        final stats = snapshot.data;
+        final globalLabel = stats == null ? 'Loading global counts…' :
+            'Database-wide clipboard counts';
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Tooltip(
+                message: 'Counts are queried from the entire PocketBase clipboard collection.',
+                child: Text(
+                  'STATISTICS',
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
               ),
-            ),
+              const SizedBox(height: 8),
+              _SidebarStatRow(
+                icon: Icons.content_copy_outlined,
+                label: 'Items',
+                value: stats?['total'] ?? 0,
+                isDark: isDark,
+                tooltip: globalLabel,
+              ),
+              _SidebarStatRow(
+                icon: Icons.copy_all_outlined,
+                label: 'Copies',
+                value: stats?['copies'] ?? 0,
+                isDark: isDark,
+                tooltip: 'All copy events across the full database',
+              ),
+              _SidebarStatRow(
+                icon: Icons.star_outline,
+                label: 'Favorites',
+                value: stats?['favorites'] ?? 0,
+                isDark: isDark,
+                tooltip: 'Favorited items across the full database',
+              ),
+              _SidebarStatRow(
+                icon: Icons.auto_awesome_outlined,
+                label: 'AI analyzed',
+                value: stats?['aiAnalyzed'] ?? 0,
+                isDark: isDark,
+                tooltip: 'AI-analyzed items across the full database',
+              ),
+            ],
           ),
-          const SizedBox(height: 8),
-          _SidebarStatRow(
-            icon: Icons.content_copy_outlined,
-            label: 'Items',
-            value: stats.totalItems,
-            isDark: isDark,
-            tooltip: 'Clipboard entries currently held in memory',
-          ),
-          _SidebarStatRow(
-            icon: Icons.copy_all_outlined,
-            label: 'Copies',
-            value: stats.totalCopyEvents,
-            isDark: isDark,
-            tooltip: 'Every copy event, including re-copies of the same item',
-          ),
-          _SidebarStatRow(
-            icon: Icons.star_outline,
-            label: 'Favorites',
-            value: stats.favoritedCount,
-            isDark: isDark,
-            tooltip: 'Items you starred, kept until you unstar them',
-          ),
-          _SidebarStatRow(
-            icon: Icons.auto_awesome_outlined,
-            label: 'AI analyzed',
-            value: stats.aiAnalyzedCount,
-            isDark: isDark,
-            tooltip: 'Items that finished AI analysis',
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -2519,10 +2601,43 @@ class _SidebarStatRow extends StatelessWidget {
 class _ShortcutsPane extends StatelessWidget {
   const _ShortcutsPane();
 
+  Future<void> _recordToggle(
+      BuildContext context, ShortcutService shortcuts) async {
+    final chord = await showDialog<_Chord>(
+      context: context,
+      builder: (_) => const _ChordRecorderDialog(
+        title: 'Open / hide panel',
+        hint: 'Press the new combination. At least one modifier is required.',
+        captureKey: true,
+      ),
+    );
+    if (chord == null) return;
+    await shortcuts.updateBindings(
+      toggleKeyId: chord.keyId,
+      toggleModifiers: chord.modifiers,
+    );
+  }
+
+  Future<void> _recordQuickPaste(
+      BuildContext context, ShortcutService shortcuts) async {
+    final chord = await showDialog<_Chord>(
+      context: context,
+      builder: (_) => const _ChordRecorderDialog(
+        title: 'Quick paste',
+        hint: 'Press any key with the modifiers you want. The digit 1–9 is '
+            'fixed; only the modifiers are used.',
+        captureKey: false,
+      ),
+    );
+    if (chord == null) return;
+    await shortcuts.updateBindings(quickModifiers: chord.modifiers);
+  }
+
   @override
   Widget build(BuildContext context) {
     final shortcuts = context.watch<ShortcutService>();
-    final active = shortcuts.hasActiveShortcuts;
+    final active = shortcuts.shortcutsActive;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(24, 24, 24, 24),
@@ -2533,11 +2648,18 @@ class _ShortcutsPane extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _kvRow(context, 'Open / hide panel',
-                    shortcuts.toggleShortcutLabel),
-                const SizedBox(height: 4),
-                _kvRow(context, 'Quick paste recent',
-                    shortcuts.quickPasteShortcutLabel),
+                _bindingRow(
+                  context,
+                  'Open / hide panel',
+                  shortcuts.toggleShortcutLabel,
+                  () => _recordToggle(context, shortcuts),
+                ),
+                _bindingRow(
+                  context,
+                  'Quick paste item 1–9',
+                  shortcuts.quickPasteShortcutLabel,
+                  () => _recordQuickPaste(context, shortcuts),
+                ),
                 const SizedBox(height: 10),
                 Container(
                   padding: const EdgeInsets.all(8),
@@ -2549,14 +2671,14 @@ class _ShortcutsPane extends StatelessWidget {
                   child: Row(
                     children: [
                       Icon(
-                        active ? Icons.check_circle : Icons.warning_amber,
+                        active ? Icons.check_circle : Icons.info_outline,
                         size: 14,
                         color: active ? Colors.green : Colors.orange,
                       ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
-                          shortcuts.statusMessage,
+                          shortcuts.displayStatusMessage,
                           style: TextStyle(
                               fontSize: 11.5,
                               color: active
@@ -2569,7 +2691,7 @@ class _ShortcutsPane extends StatelessWidget {
                 ),
                 if (shortcuts.collisions.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  const Text('Unavailable presets',
+                  const Text('Collisions',
                       style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
@@ -2581,65 +2703,268 @@ class _ShortcutsPane extends StatelessWidget {
                                 color: Colors.orange, fontSize: 11)),
                       )),
                 ],
+                const SizedBox(height: 6),
+                TextButton.icon(
+                  onPressed: () => shortcuts.resetToDefaults(),
+                  icon: const Icon(Icons.restart_alt, size: 15),
+                  label: const Text('Reset to Option + V / 1–9',
+                      style: TextStyle(fontSize: 12)),
+                ),
               ],
             ),
           ),
+        ]),
+        const SizedBox(height: 16),
+        _Section(title: 'In-App Shortcuts', children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-            child: DropdownButtonFormField<String>(
-              initialValue: ShortcutService.profiles
-                      .any((p) => p.id == shortcuts.configuredProfileId)
-                  ? shortcuts.configuredProfileId
-                  : null,
-              isDense: true,
-              decoration: const InputDecoration(
-                labelText: 'Shortcut profile',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-              items: ShortcutService.profiles
-                  .map((p) => DropdownMenuItem<String>(
-                        value: p.id,
-                        child:
-                            Text(p.label, style: const TextStyle(fontSize: 13)),
-                      ))
-                  .toList(),
-              onChanged: (profileId) async {
-                if (profileId == null) return;
-                // requestProfile applies locally when this engine owns the
-                // native registration, otherwise it only persists so the main
-                // window's engine picks it up on next launch.
-                await shortcuts.requestProfile(profileId);
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text(shortcuts.statusMessage)));
-                }
-              },
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Column(
+              children: [
+                _kvRow(context, 'Copy item 1–9 (panel focused)', '⌘ + 1–9'),
+                _kvRow(context, 'Smart command bar', '⌘ + K'),
+                _kvRow(context, 'Open settings', '⌘ + ,'),
+                _kvRow(context, 'Hide panel / exit selection', 'Esc'),
+              ],
             ),
           ),
         ]),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: isDark
+                ? AppTheme.surfaceElevatedDark
+                : AppTheme.borderLight.withValues(alpha: 0.35),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: const Text(
+            'The panel opens with your toggle chord from anywhere. macOS has no '
+            'public list of other apps’ shortcuts, so a combination is only '
+            'reported as taken when the system refuses to register it. '
+            'Option + digit becomes ¡™£¢∞§¶•ª in other apps while active.',
+            style: TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+          ),
+        ),
       ],
     );
   }
 
-  Widget _kvRow(BuildContext context, String key, String value) {
-    return Row(
-      children: [
-        Expanded(
-            child: Text(key,
+  Widget _bindingRow(
+    BuildContext context,
+    String key,
+    String value,
+    VoidCallback onRecord,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+              child: Text(key,
+                  style: const TextStyle(
+                      fontSize: 12.5, color: AppTheme.textSecondary))),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            decoration: BoxDecoration(
+              color: Theme.of(context).brightness == Brightness.dark
+                  ? AppTheme.surfaceElevatedDark
+                  : AppTheme.borderLight,
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Text(value,
                 style: const TextStyle(
-                    fontSize: 12.5, color: AppTheme.textSecondary))),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-          decoration: BoxDecoration(
-            color: Theme.of(context).brightness == Brightness.dark
-                ? AppTheme.surfaceElevatedDark
-                : AppTheme.borderLight,
-            borderRadius: BorderRadius.circular(5),
+                    fontSize: 12, fontWeight: FontWeight.w600)),
           ),
-          child: Text(value,
-              style:
-                  const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          const SizedBox(width: 6),
+          TextButton(
+            onPressed: onRecord,
+            style: TextButton.styleFrom(
+              minimumSize: const Size(0, 28),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              visualDensity: VisualDensity.compact,
+            ),
+            child: const Text('Record…', style: TextStyle(fontSize: 12)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _kvRow(BuildContext context, String key, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+              child: Text(key,
+                  style: const TextStyle(
+                      fontSize: 12.5, color: AppTheme.textSecondary))),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            decoration: BoxDecoration(
+              color: Theme.of(context).brightness == Brightness.dark
+                  ? AppTheme.surfaceElevatedDark
+                  : AppTheme.borderLight,
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Text(value,
+                style: const TextStyle(
+                    fontSize: 12, fontWeight: FontWeight.w600)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Chord {
+  const _Chord(this.keyId, this.modifiers);
+
+  final int keyId;
+  final List<HotKeyModifier> modifiers;
+}
+
+/// Captures a key combination. Auto-saves when a valid combo is pressed.
+/// Escape (with no modifiers) cancels.
+class _ChordRecorderDialog extends StatefulWidget {
+  const _ChordRecorderDialog({
+    required this.title,
+    required this.hint,
+    required this.captureKey,
+  });
+
+  final String title;
+  final String hint;
+  final bool captureKey;
+
+  @override
+  State<_ChordRecorderDialog> createState() => _ChordRecorderDialogState();
+}
+
+class _ChordRecorderDialogState extends State<_ChordRecorderDialog> {
+  final FocusNode _focus = FocusNode(debugLabel: 'shortcut-recorder');
+  List<HotKeyModifier> _modifiers = const [];
+  LogicalKeyboardKey? _key;
+  String? _error;
+
+  static final Set<LogicalKeyboardKey> _modifierKeys = {
+    LogicalKeyboardKey.shiftLeft,
+    LogicalKeyboardKey.shiftRight,
+    LogicalKeyboardKey.controlLeft,
+    LogicalKeyboardKey.controlRight,
+    LogicalKeyboardKey.altLeft,
+    LogicalKeyboardKey.altRight,
+    LogicalKeyboardKey.metaLeft,
+    LogicalKeyboardKey.metaRight,
+    LogicalKeyboardKey.capsLock,
+    LogicalKeyboardKey.fn,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  List<HotKeyModifier> _currentModifiers() {
+    final keyboard = HardwareKeyboard.instance;
+    return [
+      if (keyboard.isMetaPressed) HotKeyModifier.meta,
+      if (keyboard.isControlPressed) HotKeyModifier.control,
+      if (keyboard.isShiftPressed) HotKeyModifier.shift,
+      if (keyboard.isAltPressed) HotKeyModifier.alt,
+    ];
+  }
+
+  void _onKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return;
+    final key = event.logicalKey;
+    final modifiers = _currentModifiers();
+
+    if (_modifierKeys.contains(key)) {
+      setState(() {
+        _modifiers = modifiers;
+        _error = null;
+      });
+      return;
+    }
+
+    if (modifiers.isEmpty) {
+      if (key == LogicalKeyboardKey.escape) {
+        Navigator.of(context).pop();
+        return;
+      }
+      setState(() => _error = 'Add at least one modifier (⌘ ⌃ ⌥ ⇧).');
+      return;
+    }
+
+    if (widget.captureKey && !ShortcutService.supportsKey(key)) {
+      setState(() => _error =
+          '${ShortcutService.keyLabel(key)} is not supported. Use A–Z, 0–9, '
+          'Space, Return, Tab or Escape.');
+      return;
+    }
+
+    Navigator.of(context).pop(
+      _Chord(widget.captureKey ? key.keyId : 0, modifiers),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final preview = [
+      if (_modifiers.isNotEmpty) ShortcutService.modifierLabel(_modifiers),
+      if (_key != null)
+        ShortcutService.keyLabel(_key!),
+    ].join(' + ');
+
+    return AlertDialog(
+      title: Text('Record ${widget.title}'),
+      content: KeyboardListener(
+        focusNode: _focus,
+        autofocus: true,
+        onKeyEvent: _onKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(widget.hint,
+                style: const TextStyle(
+                    fontSize: 12, color: AppTheme.textSecondary)),
+            const SizedBox(height: 14),
+            Center(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border.all(color: AppTheme.coralColor),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  preview.isEmpty ? 'Waiting for keys…' : preview,
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(_error!,
+                  style: const TextStyle(color: Colors.orange, fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
         ),
       ],
     );

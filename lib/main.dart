@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show HttpClient;
+import 'dart:io' show Directory, HttpClient, Platform, Process, ProcessInfo, pid;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -467,6 +467,12 @@ void main(List<String> args) async {
     print('🚀 Attempting to start PocketBase server...');
     final started = await pocketBaseManager.startServer(maxRetries: 2);
     if (!started) {
+      DiagnosticsService.instance.error(
+          'pocketbase',
+          'Initial PocketBase startup failed after retries; clipboard history cannot save copies. Check bundled server binary, database directory permissions, and port ${pocketBaseManager.port}.');
+      unawaited(NotificationService.instance.show(
+          title: 'Clipboard history unavailable',
+          body: 'PocketBase did not start. Copies may not be saved; open Diagnostics → Logs for the startup error.'));
       print('⏳ Waiting additional time for server to start...');
       await Future.delayed(const Duration(seconds: 2));
     }
@@ -504,6 +510,7 @@ void main(List<String> args) async {
   // Hook-side logs (app_logs) -> this window's in-app Logs tab.
   _mainServerLogSync = ServerLogSync(pocketBaseService);
   unawaited(_mainServerLogSync!.start());
+  unawaited(_startResourceSampler());
 
   // Self-healing guard: if the PocketBase process this app is responsible for
   // dies or was never adopted (crash, watchdog giving up, port fight with
@@ -555,6 +562,51 @@ void main(List<String> args) async {
   );
 }
 
+/// Logs this process's open file-descriptor count every 5 minutes so a slow
+/// fd leak (the "works for a day, then breaks" pattern) shows up as a rising
+/// number in the Logs tab instead of being guessed at. On platforms without
+/// /proc or lsof the sampler says so once, rather than failing silently.
+Future<void> _startResourceSampler() async {
+  const interval = Duration(minutes: 5);
+  var warnedUnsupported = false;
+  while (true) {
+    await Future<void>.delayed(interval);
+    try {
+      final count = await _openFdCount();
+      if (count < 0) {
+        if (!warnedUnsupported) {
+          warnedUnsupported = true;
+          DiagnosticsService.instance.info(
+              'resources', 'fd sampling unavailable on this platform');
+        }
+        return;
+      }
+      DiagnosticsService.instance.info(
+          'resources', 'open file descriptors: $count (sampled every 5 min)');
+      final heapMb = ProcessInfo.currentRss / (1024 * 1024);
+      DiagnosticsService.instance.info(
+          'resources',
+          'process RSS: ${heapMb.toStringAsFixed(0)} MB '
+          '(sampled every 5 min; a steady climb means a leak)');
+    } catch (e) {
+      DiagnosticsService.instance
+          .warn('resources', 'fd sampling failed', error: e);
+    }
+  }
+}
+
+/// Count of open fds for this process, or -1 when unsupported.
+Future<int> _openFdCount() async {
+  if (Platform.isLinux) {
+    return (await Directory('/proc/self/fd').list().toList()).length;
+  }
+  if (Platform.isMacOS) {
+    final result = await Process.run('lsof', ['-p', '$pid', '-nP']);
+    return result.stdout.toString().split('\n').where((l) => l.isNotEmpty).length;
+  }
+  return -1;
+}
+
 /// Keeps PocketBase alive for the main window and re-syncs the superuser
 /// session after a recovery.
 ///
@@ -570,6 +622,17 @@ Future<void> _ensurePocketBaseAlive(
   // One failed HTTP check could be a transient blip; require two in a row
   // (~90s) before tearing down and restarting a server we started.
   var unhealthyChecks = 0;
+  DateTime? lastBackendFailureNoticeAt;
+  void notifyBackendFailure(String body) {
+    final now = DateTime.now();
+    final last = lastBackendFailureNoticeAt;
+    if (last != null && now.difference(last) < const Duration(minutes: 5)) {
+      return;
+    }
+    lastBackendFailureNoticeAt = now;
+    unawaited(NotificationService.instance.show(
+        title: 'Clipboard storage problem', body: body));
+  }
   while (true) {
     await Future<void>.delayed(interval);
     try {
@@ -583,6 +646,15 @@ Future<void> _ensurePocketBaseAlive(
         unhealthyChecks = 0;
         continue;
       }
+      DiagnosticsService.instance.error(
+          'pocketbase',
+          'Health probe failed (tcp=$tcpUp); '
+          '${manager.weStartedServer ? 'self-heal will retry/restart' : 'this app does not own the server and will not restart it'}');
+      notifyBackendFailure(tcpUp
+          ? 'PocketBase accepted connections but /api/health failed. '
+              'Clipboard copies may not be saved; automatic recovery is checking again.'
+          : 'PocketBase is not listening on port ${manager.port}. '
+              'Clipboard copies cannot be saved.');
       if (tcpUp) {
         unhealthyChecks++;
         if (unhealthyChecks < 2) {
@@ -601,7 +673,14 @@ Future<void> _ensurePocketBaseAlive(
         createSuperuser: false,
         maxRetries: 1,
       );
-      if (!started) continue;
+      if (!started) {
+        DiagnosticsService.instance.error(
+            'pocketbase',
+            'PocketBase restart failed after a health failure; inspect server startup logs and bundled binary/data directory permissions');
+        notifyBackendFailure(
+            'Automatic PocketBase restart failed. Open Clipboard Manager → Diagnostics → Logs; check PocketBase startup and database permissions.');
+        continue;
+      }
 
       // Give the server a moment to open its port, then re-sync credentials
       // and retry superuser auth once — the restarted instance owns the
@@ -614,6 +693,9 @@ Future<void> _ensurePocketBaseAlive(
           'pocketbase',
           'Self-heal restarted PocketBase on port ${manager.port}; '
           'superuser auth=${service.isAuthenticated}. Realtime streams re-subscribe.');
+      unawaited(NotificationService.instance.show(
+          title: 'Clipboard storage recovered',
+          body: 'PocketBase is responding again; clipboard capture can save copies.'));
       // The startup loadItems may have exhausted its retries while the
       // server was still down (boot race), leaving the UI stuck on the
       // empty state forever even though capture kept working. Reload the
@@ -631,6 +713,8 @@ Future<void> _ensurePocketBaseAlive(
       DiagnosticsService.instance.error(
           'pocketbase', 'PocketBase self-heal check crashed; retrying in 45s',
           error: e);
+      notifyBackendFailure(
+          'PocketBase health/recovery check crashed. Open Diagnostics → Logs for the error and restart details.');
       print('⚠️ PocketBase self-heal check failed: $e');
     }
   }
@@ -674,7 +758,7 @@ class MyApp extends StatefulWidget {
   State<MyApp> createState() => _MyAppState();
 }
 
-class _MyAppState extends State<MyApp> with WindowListener {
+class _MyAppState extends State<MyApp> with WindowListener, WidgetsBindingObserver {
   late KeyEventCallback _keyCallback;
 
   /// Blur events inside this window are ignored. On a cold launch the dock is
@@ -686,6 +770,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     windowManager.addListener(this);
     _keyCallback = (KeyEvent event) {
       if (event is KeyDownEvent &&
@@ -786,11 +871,47 @@ class _MyAppState extends State<MyApp> with WindowListener {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_keyCallback);
     windowManager.removeListener(this);
     widget.shortcutService.dispose();
     widget.pocketBaseManager.stopServer();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !mounted) return;
+    DiagnosticsService.instance.info(
+        'lifecycle', 'App resumed after sleep/background; checking capture and backend');
+    final provider = context.read<ClipboardProvider>();
+    provider.clipboardService.ensureMonitoring();
+    unawaited(_recoverAfterResume(provider));
+  }
+
+  Future<void> _recoverAfterResume(ClipboardProvider provider) async {
+    try {
+      final serverRunning = await widget.pocketBaseManager.isServerRunning();
+      final backendHealthy = serverRunning &&
+          await _probeHealth(widget.pocketBaseManager.port);
+      if (!backendHealthy) {
+        DiagnosticsService.instance.warn(
+            'lifecycle',
+            'PocketBase is unhealthy after resume; 45-second self-heal '
+            'watchdog will restart it if the next health probe also fails');
+      }
+      if (!mounted) return;
+      await provider.refreshMetadata();
+      if (provider.error != null || provider.items.isEmpty) {
+        unawaited(provider.loadItems());
+      }
+      DiagnosticsService.instance.info(
+          'lifecycle', 'Resume recovery completed; capture monitor confirmed active');
+    } catch (e) {
+      DiagnosticsService.instance.error(
+          'lifecycle', 'Resume recovery failed; check PocketBase and clipboard capture',
+          error: e);
+    }
   }
 
   // ── WindowListener ──

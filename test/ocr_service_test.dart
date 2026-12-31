@@ -16,7 +16,7 @@ void main() {
       const channel = MethodChannel('clipboard_app/ocr');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (MethodCall methodCall) async {
-        if (methodCall.method == 'extractText') {
+        if (methodCall.method == 'recognizeText') {
           return 'Extracted OCR Text Content';
         }
         return null;
@@ -33,15 +33,18 @@ void main() {
           .setMockMethodCallHandler(channel, null);
     });
 
-    test('extractText handles channel exceptions without crashing', () async {
+    test('extractText propagates channel exceptions so UI can show retry',
+        () async {
       const channel = MethodChannel('clipboard_app/ocr');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (MethodCall methodCall) async {
         throw PlatformException(code: 'OCR_ERROR', message: 'Vision request failed');
       });
 
-      final result = await OcrService.extractText(Uint8List(8));
-      expect(result, isNull);
+      await expectLater(
+        OcrService.extractText(Uint8List(8)),
+        throwsA(isA<PlatformException>()),
+      );
 
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, null);

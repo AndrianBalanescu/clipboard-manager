@@ -34,7 +34,7 @@ class ClipboardGridView extends StatelessWidget {
     // moved card should have been. Including the column count ensures that changing
     // grid columns in Settings completely invalidates the layout cache immediately.
     final listKey = ValueKey(
-      '$columns|'
+      '$columns|${viewProvider.cardHeight}|'
       '${items.map((item) => '${item.id}:${item.effectiveDate.microsecondsSinceEpoch}').join('|')}',
     );
 

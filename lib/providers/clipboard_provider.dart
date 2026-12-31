@@ -1,9 +1,12 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:pocketbase/pocketbase.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/clipboard_item.dart';
 import '../models/clipboard_group.dart';
 import '../models/tag.dart';
+import '../services/diagnostics_service.dart';
 import '../services/pocketbase_service.dart';
 import '../services/clipboard_service.dart';
 import '../services/url_metadata_service.dart';
@@ -145,6 +148,7 @@ Future<String?> ensureDefaultTags({
 class ClipboardProvider with ChangeNotifier {
   final PocketBaseService _pocketBaseService;
   final ClipboardService _clipboardService;
+  final bool _serverFilteringEnabled;
 
   List<ClipboardItem> _items = [];
   List<Tag> _tags = [];
@@ -184,6 +188,7 @@ class ClipboardProvider with ChangeNotifier {
 
   // Advanced search filters
   String? _filterTagId; // Filter by a specific tag
+  String? _filterAiTag; // Filter by an AI-suggested tag (ai.tags JSON array)
   String? _filterGroupId; // Filter by a specific group
   String?
       _filterSourceApp; // Filter by source application (e.g. "Terminal", "VS Code")
@@ -200,6 +205,9 @@ class ClipboardProvider with ChangeNotifier {
   bool _hasMore = true;
   bool _isLoadingMore = false;
   int _loadGeneration = 0;
+  Timer? _searchDebounce;
+  Timer? _filterDebounce;
+  int _semanticSearchGeneration = 0;
   static const int _perPage = 200;
 
   ClipboardProvider(
@@ -207,7 +215,8 @@ class ClipboardProvider with ChangeNotifier {
     this._clipboardService, {
     bool startMonitoring = true,
     bool? prefetchUrlMetadata,
-  }) {
+    bool serverFilteringEnabled = true,
+  }) : _serverFilteringEnabled = serverFilteringEnabled {
     // Secondary engines (e.g. the settings window) must NOT run their own
     // clipboard watcher: it races the main window's monitor and re-reads the
     // pasteboard on a second 1s timer.
@@ -350,6 +359,9 @@ class ClipboardProvider with ChangeNotifier {
       var fetchedItems = await _pocketBaseService.getClipboardItems(
         page: 1,
         perPage: _perPage,
+        filter: _serverFilteringEnabled ? _serverFilter : null,
+        search:
+            _serverFilteringEnabled && !_isSemanticSearch ? _searchQuery : null,
       );
 
       // A newer refresh completed while this request was in flight.
@@ -415,7 +427,9 @@ class ClipboardProvider with ChangeNotifier {
           enabled: _clipboardService.prefetchUrlMetadata);
 
       // Bound memory: drop oldest tail beyond the configured cap.
-      final pruned = pruneOldestTail(_items, _historyLimit);
+      final pruned = _searchQuery == null || _isSemanticSearch
+          ? pruneOldestTail(_items, _historyLimit)
+          : 0;
       if (pruned > 0) {
         print('Pruned $pruned old items to honor historyLimit=$_historyLimit');
       }
@@ -483,6 +497,16 @@ class ClipboardProvider with ChangeNotifier {
 
             switch (e.action) {
               case 'create':
+                if (_searchQuery != null &&
+                    !_isSemanticSearch &&
+                    !_matchesSearchQuery(item)) {
+                  break;
+                }
+                if (_serverFilteringEnabled &&
+                    _serverFilter != null &&
+                    !_matchesServerFilterLocally(item)) {
+                  break;
+                }
                 // Check if item already exists (avoid duplicates)
                 final existingIndex = _items.indexWhere((i) => i.id == item.id);
                 if (existingIndex == -1) {
@@ -504,6 +528,16 @@ class ClipboardProvider with ChangeNotifier {
                 break;
 
               case 'update':
+                if (_serverFilteringEnabled &&
+                    (_searchQuery != null &&
+                            !_isSemanticSearch &&
+                            !_matchesSearchQuery(item) ||
+                        _serverFilter != null &&
+                            !_matchesServerFilterLocally(item))) {
+                  _items.removeWhere((existing) => existing.id == item.id);
+                  notifyListeners();
+                  break;
+                }
                 // Update existing item and move to top (newest activity / recopy)
                 final index = _items.indexWhere((i) => i.id == item.id);
                 if (index != -1) {
@@ -534,10 +568,39 @@ class ClipboardProvider with ChangeNotifier {
 
       print(
           'Started realtime subscription for clipboard collection (all items)');
+      DiagnosticsService.instance.info(
+          'realtime', 'clipboard realtime subscription open');
+      // A PocketBase restart drops this stream silently. Re-subscribe once the
+      // SDK reports the disconnect; the reason is in the Logs tab.
+      if (!_disconnectWired) {
+        _disconnectWired = true;
+        _pocketBaseService.addRealtimeDisconnectListener('clipboard', () {
+          DiagnosticsService.instance.warn('realtime',
+              'clipboard realtime stream dropped; re-subscribing. '
+              'Usually means PocketBase restarted.');
+          _realtimeSubscription = null;
+          if (_resubscribePending) return;
+          _resubscribePending = true;
+          Future<void>.delayed(const Duration(seconds: 3), () {
+            _resubscribePending = false;
+            if (_realtimeReady) _startRealtimeSubscription();
+          });
+        });
+      }
     } catch (e) {
       print('Error starting realtime subscription: $e');
+      DiagnosticsService.instance.error('realtime',
+          'clipboard realtime subscription failed; will retry on next load',
+          error: e);
     }
   }
+
+  bool _disconnectWired = false;
+
+  /// Single-flight guard: a disconnect burst must schedule ONE re-subscribe,
+  /// never one per event (each scheduled attempt subscribed again, and every
+  /// failure re-armed the loop — the storm that saturated Dart's GC).
+  bool _resubscribePending = false;
 
   Future<void> loadTags() async {
     try {
@@ -688,6 +751,9 @@ class ClipboardProvider with ChangeNotifier {
       final newItems = await _pocketBaseService.getClipboardItems(
         page: nextPage,
         perPage: _perPage,
+        filter: _serverFilteringEnabled ? _serverFilter : null,
+        search:
+            _serverFilteringEnabled && !_isSemanticSearch ? _searchQuery : null,
       );
 
       if (newItems.isEmpty) {
@@ -856,6 +922,7 @@ class ClipboardProvider with ChangeNotifier {
   // ── Advanced search filters ──────────────────────────────────────
 
   String? get filterTagId => _filterTagId;
+  String? get filterAiTag => _filterAiTag;
   String? get filterGroupId => _filterGroupId;
   String? get filterSourceApp => _filterSourceApp;
   String? get filterTriageCategory => _filterTriageCategory;
@@ -868,6 +935,7 @@ class ClipboardProvider with ChangeNotifier {
   /// Check if any advanced filter is active (excluding sort)
   bool get hasActiveFilters =>
       _filterTagId != null ||
+      _filterAiTag != null ||
       _filterGroupId != null ||
       _filterSourceApp != null ||
       _filterTriageCategory != null ||
@@ -879,55 +947,140 @@ class ClipboardProvider with ChangeNotifier {
 
   void setFilterTagId(String? tagId) {
     _filterTagId = tagId;
-    notifyListeners();
+    _scheduleServerFilterReload();
+  }
+
+  /// Filter by an AI tag shown on the cards (tapping a tag chip toggles it).
+  void setFilterAiTag(String? tag) {
+    _filterAiTag = tag;
+    _scheduleServerFilterReload();
   }
 
   void setFilterGroupId(String? groupId) {
     _filterGroupId = groupId;
-    notifyListeners();
+    _scheduleServerFilterReload();
   }
 
   void setFilterSourceApp(String? app) {
     _filterSourceApp = app;
-    notifyListeners();
+    _scheduleServerFilterReload();
   }
 
   void setFilterTriageCategory(String? category) {
     _filterTriageCategory = category;
-    notifyListeners();
+    _scheduleServerFilterReload();
   }
 
   void setFilterContentType(ContentTypeFilter type) {
     _filterContentType = type;
+    _filterDebounce?.cancel();
+    _filterDebounce = Timer(const Duration(milliseconds: 200), loadItems);
     notifyListeners();
   }
 
   void setFilterDateRange(DateTime? from, DateTime? to) {
     _filterDateFrom = from;
     _filterDateTo = to;
-    notifyListeners();
+    _scheduleServerFilterReload();
   }
 
   void setFilterAiAnalyzed(bool value) {
     _filterAiAnalyzed = value;
-    notifyListeners();
+    _scheduleServerFilterReload();
   }
 
   void setFilterFavorites(bool value) {
     _filterFavorites = value;
+    _scheduleServerFilterReload();
+  }
+
+  void _scheduleServerFilterReload() {
+    _filterDebounce?.cancel();
+    _filterDebounce = Timer(const Duration(milliseconds: 200), loadItems);
     notifyListeners();
+  }
+
+  bool _matchesSearchQuery(ClipboardItem item) {
+    final query = _searchQuery?.toLowerCase();
+    if (query == null || query.isEmpty) return true;
+    return item.displayContent.toLowerCase().contains(query) ||
+        (item.json?.toString().toLowerCase().contains(query) ?? false);
+  }
+
+  String? get _serverFilter {
+    final clauses = <String>[];
+    if (_filterTagId != null) clauses.add('tags_relation = "$_filterTagId"');
+    if (_filterAiTag != null) {
+      // Verified against a live database: `ai.tags ?= "x"` matches 0 records
+      // for JSON-array tags, while `?~` correctly matches any element
+      // (substring semantics; PocketBase has no exact-match JSON element
+      // operator, so word-boundary precision is traded for correct recall).
+      final quotedTag = jsonEncode(_filterAiTag);
+      clauses.add('ai.tags ?~ $quotedTag');
+    }
+    if (_filterGroupId != null) clauses.add('group = "$_filterGroupId"');
+    if (_filterTriageCategory != null) {
+      clauses.add('ai._triage.category = "$_filterTriageCategory"');
+    }
+    if (_filterDateFrom != null) {
+      clauses.add('created_at >= "${_pbFilterDateTime(_filterDateFrom!)}"');
+    }
+    if (_filterDateTo != null) {
+      clauses.add('created_at <= "${_pbFilterDateTime(_filterDateTo!)}"');
+    }
+    if (_filterAiAnalyzed) clauses.add('ai != null && ai != ""');
+    if (_filterFavorites && _favoritesTagId != null) {
+      clauses.add('tags_relation = "$_favoritesTagId"');
+    }
+    return clauses.isEmpty ? null : clauses.join(' && ');
+  }
+
+  String _pbFilterDateTime(DateTime value) =>
+      value.toUtc().toIso8601String().replaceFirst('T', ' ');
+
+  bool _matchesServerFilterLocally(ClipboardItem item) {
+    if (_filterTagId != null && !item.tagIds.contains(_filterTagId)) {
+      return false;
+    }
+    if (_filterAiTag != null && !item.aiTags.contains(_filterAiTag)) {
+      return false;
+    }
+    if (_filterGroupId != null && item.groupId != _filterGroupId) return false;
+    if (_filterSourceApp != null &&
+        !(item.sourceApp
+                ?.toLowerCase()
+                .contains(_filterSourceApp!.toLowerCase()) ??
+            false)) {
+      return false;
+    }
+    if (_filterTriageCategory != null &&
+        item.triageCategory != _filterTriageCategory) {
+      return false;
+    }
+    if (_filterDateFrom != null && item.createdAt.isBefore(_filterDateFrom!)) {
+      return false;
+    }
+    if (_filterDateTo != null && item.createdAt.isAfter(_filterDateTo!)) {
+      return false;
+    }
+    if (_filterAiAnalyzed && !item.hasAiAnalysis) return false;
+    if (_filterFavorites && !isFavorited(item)) return false;
+    return true;
   }
 
   /// Clear all advanced filters (keep search query and sort mode)
   void clearFilters() {
     _filterTagId = null;
+    _filterAiTag = null;
     _filterGroupId = null;
+    _filterSourceApp = null;
+    _filterTriageCategory = null;
     _filterContentType = ContentTypeFilter.all;
     _filterDateFrom = null;
     _filterDateTo = null;
     _filterAiAnalyzed = false;
     _filterFavorites = false;
-    notifyListeners();
+    _scheduleServerFilterReload();
   }
 
   /// Whether more items can be loaded from the server.
@@ -958,7 +1111,7 @@ class ClipboardProvider with ChangeNotifier {
             .where((r) => itemMap.containsKey(r.id))
             .map((r) => itemMap[r.id]!)
             .toList();
-      } else {
+      } else if (!_serverFilteringEnabled || _isSemanticSearch) {
         final query = _searchQuery!.toLowerCase();
         list = list.where((item) {
           return item.displayContent.toLowerCase().contains(query);
@@ -969,6 +1122,11 @@ class ClipboardProvider with ChangeNotifier {
     // 2. Tag filter
     if (_filterTagId != null) {
       list = list.where((item) => item.tagIds.contains(_filterTagId)).toList();
+    }
+
+    // 2a. AI tag filter (tags rendered as chips on the cards)
+    if (_filterAiTag != null) {
+      list = list.where((item) => item.aiTags.contains(_filterAiTag)).toList();
     }
 
     // 2b. Group filter
@@ -1098,12 +1256,19 @@ class ClipboardProvider with ChangeNotifier {
     String? rerankApiKey,
   }) {
     final normalizedQuery = query?.trim();
+    final changed = _searchQuery !=
+        (normalizedQuery == null || normalizedQuery.isEmpty
+            ? null
+            : normalizedQuery);
     _searchQuery = normalizedQuery == null || normalizedQuery.isEmpty
         ? null
         : normalizedQuery;
-    // Keep the current page sequence intact. Search filters the locally loaded
-    // cache; loadMore can then continue from the next server page without
-    // invalidating an in-flight initial history load or fetching duplicate pages.
+    if (changed && !_isSemanticSearch && _serverFilteringEnabled) {
+      _searchDebounce?.cancel();
+      _searchDebounce = Timer(const Duration(milliseconds: 300), () {
+        loadItems();
+      });
+    }
     if (_isSemanticSearch && _searchQuery != null) {
       triggerSemanticSearch(
         baseUrl: embeddingBaseUrl,
@@ -1187,6 +1352,7 @@ class ClipboardProvider with ChangeNotifier {
     String? rerankModel,
     String? rerankApiKey,
   }) async {
+    final generation = ++_semanticSearchGeneration;
     final query = _searchQuery;
     if (query == null || query.trim().isEmpty) {
       _semanticResults = null;
@@ -1206,6 +1372,7 @@ class ClipboardProvider with ChangeNotifier {
         model: model ?? 'BAAI/bge-m3',
       );
 
+      if (generation != _semanticSearchGeneration) return;
       if (queryEmbedding != null && queryEmbedding.isNotEmpty) {
         final scored = VectorSearchService.instance.rankItems(
           queryEmbedding,
@@ -1233,9 +1400,10 @@ class ClipboardProvider with ChangeNotifier {
     } catch (e) {
       debugPrint('Semantic search error: $e');
       _semanticResults = null;
-    } finally {
-      _isSearchingSemantic = false;
-      notifyListeners();
+      if (generation == _semanticSearchGeneration) {
+        _isSearchingSemantic = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1449,6 +1617,9 @@ class ClipboardProvider with ChangeNotifier {
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
+    _filterDebounce?.cancel();
+    _semanticSearchGeneration++;
     // Unsubscribe from realtime updates
     if (_realtimeSubscription != null) {
       try {

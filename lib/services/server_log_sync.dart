@@ -14,6 +14,8 @@ class ServerLogSync {
   final PocketBaseService _pb;
   bool _started = false;
   void Function()? _unsubscribe;
+  int _retryAttempt = 0;
+  bool _retryPending = false;
 
   bool get isStarted => _started;
 
@@ -50,6 +52,7 @@ class ServerLogSync {
         DiagnosticsService.instance.ingestServerLog,
         onDisconnect: () => _onDropped(null),
       );
+      _retryAttempt = 0;
       DiagnosticsService.instance.info(
           'pocketbase', 'Server log realtime subscription open');
     } catch (e) {
@@ -60,7 +63,7 @@ class ServerLogSync {
         'Check that PocketBase is running on 127.0.0.1 and that the app_logs collection exists.',
         error: e,
       );
-      _scheduleRetry(attempt);
+      _scheduleRetry();
     }
   }
 
@@ -72,18 +75,28 @@ class ServerLogSync {
       error: error,
     );
     _unsubscribe = null;
-    _scheduleRetry(1);
+    _scheduleRetry();
   }
 
-  void _scheduleRetry(int attempt) {
-    if (!_started) return;
-    final delay = Duration(seconds: (attempt * 3).clamp(3, 30));
-    Future<void>.delayed(delay, () => _subscribe(attempt: attempt + 1));
+  /// Schedules ONE retry. Without the single-flight guard a failing stream
+  /// re-armed a retry per disconnect event, and each retry subscribed again —
+  /// an unbounded loop that ran the Dart heap to 3 GB (app Not Responding).
+  void _scheduleRetry() {
+    if (!_started || _retryPending) return;
+    _retryPending = true;
+    _retryAttempt = (_retryAttempt + 1).clamp(1, 10);
+    final delay = Duration(seconds: (_retryAttempt * 3).clamp(3, 30));
+    Future<void>.delayed(delay, () {
+      _retryPending = false;
+      _subscribe(attempt: _retryAttempt);
+    });
   }
 
   void stop() {
     _unsubscribe?.call();
     _unsubscribe = null;
     _started = false;
+    _retryPending = false;
+    _retryAttempt = 0;
   }
 }

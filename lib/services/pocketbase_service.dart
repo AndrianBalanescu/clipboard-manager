@@ -77,6 +77,8 @@ class PocketBaseService {
 
     _baseUrl = url ?? _defaultUrl;
     _pb = PocketBase(_baseUrl);
+    // A new client has no realtime hook yet; re-install it on first subscribe.
+    _disconnectHookInstalled = false;
 
     // Load admin email from environment
     _adminEmail =
@@ -1107,6 +1109,40 @@ class PocketBaseService {
     }
   }
 
+  /// Realtime disconnect listeners, keyed so re-registration REPLACES instead
+  /// of appending. The SDK exposes ONE client-wide `realtime.onDisconnect`
+  /// slot, so subscribers register here and the slot fans out to all of them.
+  ///
+  /// Keyed storage is load-bearing: a reconnect loop re-subscribes repeatedly,
+  /// and an appending list made every re-subscribe add another closure until
+  /// the fan-out itself became an unbounded retry storm (observed live
+  /// 2026-12-31: 3 GB heap, 99% CPU, app Not Responding).
+  final Map<Object, void Function()> _disconnectListeners =
+      <Object, void Function()>{};
+  bool _disconnectHookInstalled = false;
+
+  /// Registers [listener] under [key], replacing any previous listener for the
+  /// same key. Callers must pass a stable key per stream (e.g. 'app_logs').
+  void addRealtimeDisconnectListener(Object key, void Function() listener) {
+    _disconnectListeners[key] = listener;
+    _installRealtimeDisconnectHook();
+  }
+
+  void _installRealtimeDisconnectHook() {
+    if (_disconnectHookInstalled) return;
+    _disconnectHookInstalled = true;
+    _pb.realtime.onDisconnect = (_) {
+      for (final listener in List<void Function()>.of(_disconnectListeners.values)) {
+        try {
+          listener();
+        } catch (e) {
+          DiagnosticsService.instance.error(
+              'pocketbase', 'realtime disconnect listener threw', error: e);
+        }
+      }
+    };
+  }
+
   /// Subscribes to newly created server-side log records and returns the
   /// unsubscribe callback for the caller to keep. [onDisconnect] fires when the
   /// SDK reports the stream failed (e.g. PocketBase restarted), so the caller
@@ -1119,7 +1155,7 @@ class PocketBaseService {
     // The SDK reports a dropped SSE stream on the client-level realtime hook,
     // not per subscription. Install it so the caller can re-subscribe.
     if (onDisconnect != null) {
-      _pb.realtime.onDisconnect = (_) => onDisconnect();
+      addRealtimeDisconnectListener('app_logs', onDisconnect);
     }
     final subscription = await _pb.collection('app_logs').subscribe('*', (e) {
       if (e.action != 'create') return;

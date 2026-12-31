@@ -183,13 +183,36 @@ const VISION_MIME_BY_EXT = {
 
 function visionSettings() {
   const enabled = isExplicitlyEnabled(getAppSetting("ai_vision_enabled"));
-  let model = getAppSetting("ai_vision_model");
+  let model = getAppSetting("ai_vision_model") || getAppSetting("ai_image_model");
   if (typeof model === "string") {
     model = model.replace(/^["']+|["']+$/g, "").trim();
   } else if (model && typeof model === "object") {
     model = null;
   }
-  return { enabled: enabled && !!model, model: model || null };
+  // Model is optional: when enabled without an explicit ID, the primary text
+  // model configured above is used (most modern models are vision-capable).
+  return { enabled: enabled, model: model || null };
+}
+
+/**
+ * Reasoning effort for chat-completion requests.
+ *
+ * Stored in app_settings "ai_reasoning_effort": "off" | "low" | "medium" |
+ * "high". Default is "low" so reasoning-capable models don't burn tokens by
+ * default; "off" maps to the OpenAI-compatible `reasoning_effort: "none"`
+ * value (gateways that ignore unknown fields simply behave as before).
+ */
+const REASONING_EFFORT_VALUES = { off: "none", low: "low", medium: "medium", high: "high" };
+
+function reasoningEffortSetting() {
+  let raw = getAppSetting("ai_reasoning_effort");
+  if (typeof raw === "string") {
+    raw = raw.replace(/^["']+|["']+$/g, "").trim().toLowerCase();
+  } else if (raw && typeof raw === "object") {
+    raw = null;
+  }
+  const key = raw && REASONING_EFFORT_VALUES[raw] ? raw : "low";
+  return REASONING_EFFORT_VALUES[key];
 }
 
 function imageMimeFromFilename(filename) {
@@ -696,6 +719,52 @@ function cancelAiBackfill() {
   return backfillProgressOf(state, "cancelled");
 }
 
+
+/**
+ * Analysis coverage across the whole clipboard history (not the backfill job).
+ * `analyzed` counts records that carry at least one field of the currently
+ * enabled prompts; `pending` is the honest remainder. Bounded scan so the
+ * settings pane stays responsive on very large histories.
+ */
+function getAiAnalysisCoverage() {
+  const prompts = getAiPrompts();
+  const names = enabledPromptNames(prompts);
+  const collection = $app.findCollectionByNameOrId("clipboard");
+  const pageSize = 500;
+  const maxScan = 20000;
+  let offset = 0;
+  let total = 0;
+  let analyzed = 0;
+  let scanned = 0;
+
+  while (offset < maxScan) {
+    let page = [];
+    try {
+      page = $app.findRecordsByFilter(collection.id, "", "+id", pageSize, offset);
+    } catch (err) {
+      console.warn(`coverage scan failed at offset ${offset}: ${err && err.message ? err.message : err}`);
+      break;
+    }
+    if (!page.length) break;
+    for (const record of page) {
+      if (isRecordAnalyzed(record, names)) analyzed++;
+    }
+    total += page.length;
+    scanned += page.length;
+    if (page.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  return {
+    total: total,
+    analyzed: analyzed,
+    pending: Math.max(0, total - analyzed),
+    scanned: scanned,
+    truncated: scanned >= maxScan,
+    prompt_names: names,
+  };
+}
+
 function getAiBackfillProgress() {
   const state = loadBackfillState();
   if (!state) {
@@ -1169,7 +1238,7 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
     imageFilename = Array.isArray(fileField) ? fileField[0] : fileField;
     const ocrText = typeof clipboardText === "string" ? clipboardText.trim() : "";
 
-    if (!vision.enabled || !vision.model) {
+    if (!vision.enabled) {
       if (!ocrText) {
         return "skip:vision not enabled (ai_vision_enabled / ai_vision_model) and no OCR/text fallback for image record";
       }
@@ -1249,11 +1318,10 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
   // An explicitly configured vision model takes precedence for actual image
   // payloads; endpoint/key/headers stay whatever the active provider resolves
   // to (no silent endpoint or provider substitution).
-  if (isImage && vision.enabled && vision.model) {
-    activeModel = vision.model;
-    categoryPromptOverride = getAppSetting("ai_image_prompt");
-  } else if (isImage) {
-    activeModel = getAppSetting("ai_image_model") || activeModel;
+  if (isImage) {
+    if (vision.enabled) {
+      activeModel = vision.model || activeModel;
+    }
     categoryPromptOverride = getAppSetting("ai_image_prompt");
   } else if (isCode) {
     activeModel = getAppSetting("ai_code_model") || activeModel;
@@ -1347,6 +1415,9 @@ function triggerAiAnalysis(record, fileDataBuffer = null) {
       model: activeModel,
       messages: messages
     };
+    // Reasoning effort applies only to chat-completions endpoints; "off"
+    // maps to the OpenAI-compatible "none" value.
+    requestBody.reasoning_effort = reasoningEffortSetting();
   }
 
   // Make API call with retry. Two models are attempted in order: the primary
@@ -1660,6 +1731,7 @@ function drainAiQueue(maxItems) {
         // Retrying can never succeed — drop immediately instead of burning
         // queue retries on a permanently-unanalyzable item.
         console.warn(`drainAiQueue: record ${recordId} skipped (${outcome})`);
+        logServerEvent("warn", "ai", `record ${recordId} skipped`, outcome);
         continue;
       }
       if (!outcome) {
@@ -1827,7 +1899,8 @@ Content to analyze:
 
   const requestBody = {
     model: config.model,
-    messages: [{ role: "user", content: fullPrompt }]
+    messages: [{ role: "user", content: fullPrompt }],
+    reasoning_effort: reasoningEffortSetting()
   };
 
   try {
@@ -2139,5 +2212,6 @@ module.exports = {
   startAiBackfill,
   drainAiBackfill,
   cancelAiBackfill,
-  getAiBackfillProgress
+  getAiBackfillProgress,
+  getAiAnalysisCoverage
 };

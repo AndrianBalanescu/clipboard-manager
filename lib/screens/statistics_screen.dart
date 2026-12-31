@@ -1,26 +1,48 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/clipboard_provider.dart';
-import '../services/statistics_service.dart';
-import '../utils/content_type_detector.dart';
 import '../utils/theme.dart';
 
-class StatisticsScreen extends StatelessWidget {
+class StatisticsScreen extends StatefulWidget {
   const StatisticsScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final provider = context.watch<ClipboardProvider>();
-    final stats = StatisticsService(
-      items: provider.items,
-      tags: provider.tags.map((t) => t.name).toList(),
-    );
+  State<StatisticsScreen> createState() => _StatisticsScreenState();
+}
 
+class _StatisticsScreenState extends State<StatisticsScreen> {
+  late Future<Map<String, dynamic>> _globalStats;
+  late Future<Map<String, int>> _typeCounts;
+  late Future<Map<String, dynamic>> _topCopied;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAll();
+  }
+
+  void _loadAll() {
+    final pb = context.read<ClipboardProvider>().pocketBaseService;
+    _globalStats = pb.getClipboardStats();
+    _typeCounts = pb.getGlobalContentTypeCounts();
+    _topCopied = pb.getGlobalTopCopied();
+  }
+
+  void _refresh() {
+    setState(_loadAll);
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: isDark ? AppTheme.baseDark : AppTheme.surfaceLight,
       appBar: AppBar(
-        title: const Text('Statistics', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+        title: const Text('Statistics',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+        actions: [
+          IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh))
+        ],
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, size: 18),
           onPressed: () => Navigator.pop(context),
@@ -29,57 +51,144 @@ class StatisticsScreen extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          _SummaryRow(stats: stats),
+          FutureBuilder<Map<String, dynamic>>(
+            future: _globalStats,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Text(
+                    'Could not load global statistics: ${snapshot.error}');
+              }
+              if (!snapshot.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final data = snapshot.data!;
+              final dailyCounts = (data['dailyCounts'] as List).cast<int>();
+              return Column(children: [
+                _GlobalSummaryRow(
+                  total: data['total'] as int,
+                  today: data['today'] as int,
+                  last7Days: data['last7Days'] as int,
+                ),
+                const SizedBox(height: 16),
+                _GlobalActivityChart(counts: dailyCounts),
+              ]);
+            },
+          ),
           const SizedBox(height: 16),
-          _ActivityChart(stats: stats),
+          FutureBuilder<Map<String, int>>(
+            future: _typeCounts,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Text(
+                    'Could not load content types: ${snapshot.error}');
+              }
+              if (!snapshot.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              return _ContentTypeBreakdown(counts: snapshot.data!);
+            },
+          ),
           const SizedBox(height: 16),
-          _ContentTypeBreakdown(stats: stats),
-          const SizedBox(height: 16),
-          _TopCopiedItems(stats: stats),
+          FutureBuilder<Map<String, dynamic>>(
+            future: _topCopied,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Text('Could not load top copied: ${snapshot.error}');
+              }
+              if (!snapshot.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              return _TopCopiedItems(data: snapshot.data!);
+            },
+          ),
         ],
       ),
     );
   }
 }
 
-// ── Summary cards: total items, total copies, favorites, AI analyzed ──
-class _SummaryRow extends StatelessWidget {
-  final StatisticsService stats;
-  const _SummaryRow({required this.stats});
+class _GlobalSummaryRow extends StatelessWidget {
+  final int total;
+  final int today;
+  final int last7Days;
+
+  const _GlobalSummaryRow({
+    required this.total,
+    required this.today,
+    required this.last7Days,
+  });
+
+  @override
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, constraints) {
+        final columns = constraints.maxWidth < 520 ? 1 : 3;
+        return GridView.count(
+          crossAxisCount: columns,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          childAspectRatio: columns == 1 ? 3.2 : 1.2,
+          mainAxisSpacing: 8,
+          crossAxisSpacing: 8,
+          children: [
+            _StatCard(
+                icon: Icons.all_inbox, label: 'All-time', value: '$total'),
+            _StatCard(icon: Icons.today, label: 'Today', value: '$today'),
+            _StatCard(
+                icon: Icons.date_range,
+                label: 'Last 7 days',
+                value: '$last7Days'),
+          ],
+        );
+      });
+}
+
+class _GlobalActivityChart extends StatelessWidget {
+  final List<int> counts;
+  const _GlobalActivityChart({required this.counts});
 
   @override
   Widget build(BuildContext context) {
-    final cards = [
-      _StatCard(
-        icon: Icons.content_copy,
-        label: 'Total Items',
-        value: stats.totalItems.toString(),
-      ),
-      _StatCard(
-        icon: Icons.copy_all,
-        label: 'Copy Events',
-        value: stats.totalCopyEvents.toString(),
-      ),
-      _StatCard(
-        icon: Icons.star,
-        label: 'Favorites',
-        value: stats.favoritedCount.toString(),
-      ),
-      _StatCard(
-        icon: Icons.auto_awesome,
-        label: 'AI Analyzed',
-        value: stats.aiAnalyzedCount.toString(),
-      ),
-    ];
-
-    return GridView.count(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      crossAxisCount: 4,
-      childAspectRatio: 1.0,
-      mainAxisSpacing: 8,
-      crossAxisSpacing: 8,
-      children: cards,
+    final now = DateTime.now();
+    final maxCount =
+        counts.isEmpty ? 1 : counts.reduce((a, b) => a > b ? a : b);
+    final start = DateTime(now.year, now.month, now.day)
+        .subtract(const Duration(days: 6));
+    const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.glassyDark(context)
+          : AppTheme.glassyLight(context),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('Global clips · Last 7 days',
+            style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 16),
+        SizedBox(
+            height: 110,
+            child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+              for (var i = 0; i < counts.length; i++)
+                Expanded(
+                    child: Column(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                      Text('${counts[i]}',
+                          style: Theme.of(context).textTheme.bodySmall),
+                      const SizedBox(height: 4),
+                      Container(
+                        height: maxCount == 0 ? 2 : counts[i] / maxCount * 70,
+                        margin: const EdgeInsets.symmetric(horizontal: 3),
+                        decoration: const BoxDecoration(
+                          color: AppTheme.primaryColor,
+                          borderRadius:
+                              BorderRadius.vertical(top: Radius.circular(4)),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(labels[start.add(Duration(days: i)).weekday - 1],
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ])),
+            ])),
+      ]),
     );
   }
 }
@@ -99,9 +208,8 @@ class _StatCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
-      decoration: isDark
-          ? AppTheme.glassyDark(context)
-          : AppTheme.glassyLight(context),
+      decoration:
+          isDark ? AppTheme.glassyDark(context) : AppTheme.glassyLight(context),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -127,146 +235,50 @@ class _StatCard extends StatelessWidget {
   }
 }
 
-// ── 7-day activity bar chart ──
-class _ActivityChart extends StatelessWidget {
-  final StatisticsService stats;
-  const _ActivityChart({required this.stats});
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final dailyData = stats.itemsPerDay(days: 7);
-    final maxCount = dailyData.isEmpty
-        ? 1.0
-        : dailyData.map((d) => d.count).reduce((a, b) => a > b ? a : b).toDouble();
-
-    final dayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: isDark
-          ? AppTheme.glassyDark(context)
-          : AppTheme.glassyLight(context),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(Icons.bar_chart, size: 18, color: AppTheme.primaryColor),
-              const SizedBox(width: 8),
-              Text(
-                'Last 7 Days',
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
-              ),
-              const Spacer(),
-              Text(
-                'Avg ${stats.avgCopiesPerItem.toStringAsFixed(1)}/item',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: AppTheme.textSecondary,
-                    ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          SizedBox(
-            height: 120,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                for (int i = 0; i < dailyData.length; i++) ...[
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        Text(
-                          '${dailyData[i].count}',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                        const SizedBox(height: 4),
-                        Container(
-                          width: double.infinity,
-                          height: maxCount > 0
-                              ? (dailyData[i].count / maxCount) * 80
-                              : 0,
-                          margin: const EdgeInsets.symmetric(horizontal: 3),
-                          decoration: BoxDecoration(
-                            color: AppTheme.primaryColor.withValues(
-                              alpha: dailyData[i].count > 0 ? 0.8 : 0.15,
-                            ),
-                            borderRadius: const BorderRadius.only(
-                              topLeft: Radius.circular(4),
-                              topRight: Radius.circular(4),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          dayLabels[dailyData[i].date.weekday - 1],
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                color: isDark
-                                    ? AppTheme.textSecondary
-                                    : AppTheme.textSecondary,
-                              ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Content type breakdown (horizontal bars) ──
+// ── Content type breakdown (global DB-wide counts via PB filters) ──
 class _ContentTypeBreakdown extends StatelessWidget {
-  final StatisticsService stats;
-  const _ContentTypeBreakdown({required this.stats});
+  final Map<String, int> counts;
+  const _ContentTypeBreakdown({required this.counts});
+
+  static const _labels = {
+    'CODE': 'Code',
+    'URL': 'URLs',
+    'DATA': 'Data / JSON',
+    'PROSE': 'Prose & Text',
+    'OTHER': 'Other / Triage',
+    'IMAGE': 'Images',
+  };
+
+  static const _icons = {
+    'CODE': Icons.code,
+    'URL': Icons.link,
+    'DATA': Icons.data_object,
+    'PROSE': Icons.text_snippet,
+    'OTHER': Icons.category_outlined,
+    'IMAGE': Icons.image_outlined,
+  };
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final breakdown = stats.contentTypeBreakdown;
-    final total = breakdown.values.fold(0, (a, b) => a + b);
-    final sortedEntries = breakdown.entries.toList()
+    final sortedEntries = counts.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-
-    final typeIcons = {
-      ContentType.plain: Icons.text_snippet,
-      ContentType.url: Icons.link,
-      ContentType.code: Icons.code,
-      ContentType.json: Icons.data_object,
-      ContentType.email: Icons.email,
-      ContentType.filePath: Icons.folder_open,
-    };
-    final typeLabels = {
-      ContentType.plain: 'Plain Text',
-      ContentType.url: 'URLs',
-      ContentType.code: 'Code',
-      ContentType.json: 'JSON',
-      ContentType.email: 'Email',
-      ContentType.filePath: 'Files',
-    };
+    final total = counts.values.fold<int>(0, (a, b) => a + b);
 
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: isDark
-          ? AppTheme.glassyDark(context)
-          : AppTheme.glassyLight(context),
+      decoration:
+          isDark ? AppTheme.glassyDark(context) : AppTheme.glassyLight(context),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Icon(Icons.pie_chart, size: 18, color: AppTheme.primaryColor),
+              const Icon(Icons.pie_chart,
+                  size: 18, color: AppTheme.primaryColor),
               const SizedBox(width: 8),
               Text(
-                'Content Types',
+                'Content Types (entire database)',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.bold,
                     ),
@@ -291,17 +303,15 @@ class _ContentTypeBreakdown extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 4),
                   child: Row(
                     children: [
-                      Icon(typeIcons[entry.key], size: 14,
-                          color: AppTheme.iconMutedDark),
+                      Icon(_icons[entry.key],
+                          size: 14, color: AppTheme.iconMutedDark),
                       const SizedBox(width: 6),
-                      Text(typeLabels[entry.key] ?? entry.key.name),
+                      Text(_labels[entry.key] ?? entry.key),
                       const Spacer(),
                       Text(
                         '${entry.value} (${(entry.value / total * 100).round()}%)',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: isDark
-                                    ? AppTheme.textSecondary
-                                    : AppTheme.textSecondary,
+                              color: AppTheme.textSecondary,
                             ),
                       ),
                     ],
@@ -311,11 +321,10 @@ class _ContentTypeBreakdown extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 8),
                   child: LinearProgressIndicator(
                     value: entry.value / total,
-                    backgroundColor: isDark
-                        ? AppTheme.cardDark
-                        : AppTheme.borderLight,
-                    valueColor:
-                        const AlwaysStoppedAnimation<Color>(AppTheme.primaryColor),
+                    backgroundColor:
+                        isDark ? AppTheme.cardDark : AppTheme.borderLight,
+                    valueColor: const AlwaysStoppedAnimation<Color>(
+                        AppTheme.primaryColor),
                     minHeight: 6,
                     borderRadius: BorderRadius.circular(3),
                   ),
@@ -327,38 +336,39 @@ class _ContentTypeBreakdown extends StatelessWidget {
   }
 }
 
-// ── Top 5 most-copied items ──
+// ── Top 5 most-copied items across the entire database ──
 class _TopCopiedItems extends StatelessWidget {
-  final StatisticsService stats;
-  const _TopCopiedItems({required this.stats});
+  final Map<String, dynamic> data;
+  const _TopCopiedItems({required this.data});
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final topItems = stats.topCopiedItems;
+    final topItems = (data['items'] as List).cast<dynamic>();
+    final peakHour = data['peakHour'] as int? ?? -1;
 
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: isDark
-          ? AppTheme.glassyDark(context)
-          : AppTheme.glassyLight(context),
+      decoration:
+          isDark ? AppTheme.glassyDark(context) : AppTheme.glassyLight(context),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Icon(Icons.trending_up, size: 18, color: AppTheme.primaryColor),
+              const Icon(Icons.trending_up,
+                  size: 18, color: AppTheme.primaryColor),
               const SizedBox(width: 8),
               Text(
-                'Most Copied',
+                'Most Copied (all items)',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.bold,
                     ),
               ),
               const Spacer(),
-              if (stats.mostActiveHour >= 0)
+              if (peakHour >= 0)
                 Text(
-                  'Peak hour: ${stats.mostActiveHour}:00',
+                  'Peak hour: $peakHour:00',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: AppTheme.textSecondary,
                       ),
@@ -383,7 +393,8 @@ class _TopCopiedItems extends StatelessWidget {
                 contentPadding: EdgeInsets.zero,
                 leading: CircleAvatar(
                   radius: 14,
-                  backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.15),
+                  backgroundColor:
+                      AppTheme.primaryColor.withValues(alpha: 0.15),
                   child: Text(
                     '${i + 1}',
                     style: const TextStyle(

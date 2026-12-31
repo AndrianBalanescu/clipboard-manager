@@ -133,19 +133,20 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
     Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
   }
 
-  /// Global in-window shortcuts: ⌘, opens Preferences (matches tooltip).
-  /// Esc exits selection mode.
+  /// Esc: first exits selection mode, then hides the panel unless pinned.
+  /// This is the only Escape handler in the main engine — dialogs keep their
+  /// own Escape handling because they live on a separate focus scope.
   void _handleKeyEvent(KeyEvent event) {
     if (event is! KeyDownEvent) return;
-    final key = event.logicalKey;
-    final isMeta = HardwareKeyboard.instance.isMetaPressed;
-    if (isMeta && key == LogicalKeyboardKey.comma) {
-      SettingsWindow.open();
-    } else if (key == LogicalKeyboardKey.escape) {
-      final provider = context.read<ClipboardProvider>();
-      if (provider.selectionMode) {
-        provider.toggleSelectionMode();
-      }
+    if (event.logicalKey != LogicalKeyboardKey.escape) return;
+    final provider = context.read<ClipboardProvider>();
+    if (provider.selectionMode) {
+      provider.toggleSelectionMode();
+      return;
+    }
+    final viewProvider = context.read<ViewProvider>();
+    if (!viewProvider.isPinned) {
+      windowManager.hide();
     }
   }
 
@@ -555,6 +556,48 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
                     color: dividerColor,
                   ),
                   const SizedBox(width: 5),
+                  // Visible indicator for an AI-tag filter started by
+                  // clicking a tag chip on a card — otherwise the active
+                  // filter is invisible unless you open the filter sheet.
+                  if (provider.filterAiTag != null)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: GestureDetector(
+                        onTap: () => provider.setFilterAiTag(null),
+                        child: Container(
+                          height: 26,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: AppTheme.primaryColor.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color:
+                                  AppTheme.primaryColor.withValues(alpha: 0.5),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.sell_outlined,
+                                  size: 12, color: AppTheme.primaryColor),
+                              const SizedBox(width: 4),
+                              Text(
+                                provider.filterAiTag!,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppTheme.primaryColor,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              const Icon(Icons.close,
+                                  size: 11, color: AppTheme.primaryColor),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                   _buildCustomPill(
                     label: "Starred",
                     icon: provider.filterFavorites

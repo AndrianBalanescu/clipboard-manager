@@ -32,11 +32,19 @@ class _PasteboardChannel {
       return await _channel
           .invokeMethod<int>('getChangeCount')
           .timeout(_channelTimeout);
-    } on MissingPluginException {
+    } on MissingPluginException catch (e) {
+      DiagnosticsService.instance.warn('pasteboard',
+          'getChangeCount missing native plugin; falling back to content reads',
+          error: e);
       return null;
-    } on PlatformException {
+    } on PlatformException catch (e) {
+      DiagnosticsService.instance.warn('pasteboard',
+          'getChangeCount failed; falling back to content reads', error: e);
       return null;
-    } on TimeoutException {
+    } on TimeoutException catch (e) {
+      DiagnosticsService.instance.error('pasteboard',
+          'getChangeCount timed out after ${_channelTimeout.inSeconds}s; native pasteboard bridge may be wedged',
+          error: e);
       return null;
     }
   }
@@ -48,11 +56,18 @@ class _PasteboardChannel {
       return await _channel
           .invokeMethod<String>('getSourceApp')
           .timeout(_channelTimeout);
-    } on MissingPluginException {
+    } on MissingPluginException catch (e) {
+      DiagnosticsService.instance.warn('pasteboard',
+          'getSourceApp missing native plugin; source app will be unknown',
+          error: e);
       return null;
-    } on PlatformException {
+    } on PlatformException catch (e) {
+      DiagnosticsService.instance.warn('pasteboard',
+          'getSourceApp failed; source app will be unknown', error: e);
       return null;
-    } on TimeoutException {
+    } on TimeoutException catch (e) {
+      DiagnosticsService.instance.warn('pasteboard',
+          'getSourceApp timed out; source app will be unknown', error: e);
       return null;
     }
   }
@@ -64,11 +79,20 @@ class _PasteboardChannel {
       return await _channel
           .invokeMethod<String>('getFilePaths')
           .timeout(_channelTimeout);
-    } on MissingPluginException {
+    } on MissingPluginException catch (e) {
+      DiagnosticsService.instance.warn('pasteboard',
+          'getFilePaths missing native plugin; file-copy capture unavailable',
+          error: e);
       return null;
-    } on PlatformException {
+    } on PlatformException catch (e) {
+      DiagnosticsService.instance.error('pasteboard',
+          'getFilePaths failed; Finder file-copy capture unavailable',
+          error: e);
       return null;
-    } on TimeoutException {
+    } on TimeoutException catch (e) {
+      DiagnosticsService.instance.error('pasteboard',
+          'getFilePaths timed out after ${_channelTimeout.inSeconds}s; Finder file-copy capture unavailable',
+          error: e);
       return null;
     }
   }
@@ -115,6 +139,11 @@ class ClipboardService {
   /// is one await, so a slow-but-working save produces exactly one 30 s gap of
   /// silence. Equal values would release a healthy pass mid-flight.
   static const Duration _passTimeout = Duration(seconds: 45);
+
+  /// Last time the poll timer fired. A healthy 1s timer refreshes this every
+  /// second, so a gap beyond [_pollSilenceLimit] means the timer itself died.
+  DateTime? _lastPollAt;
+  static const Duration _pollSilenceLimit = Duration(seconds: 30);
   static const Duration _watchdogTick = Duration(seconds: 5);
 
   /// Fired when capture starts failing or a pass wedges. [main] wires this to
@@ -209,15 +238,33 @@ class ClipboardService {
     return expires != null && expires.isAfter(now);
   }
 
+  bool get isMonitoring => _isMonitoring;
+
+  /// Ensures the capture poller is running after system sleep/resume. This is
+  /// safe to call repeatedly and preserves the configured polling interval.
+  void ensureMonitoring() {
+    if (_isMonitoring && _timer?.isActive == true) return;
+    DiagnosticsService.instance.warn(
+      'clipboard',
+      'Capture monitor was inactive on resume; restarting the poll timer',
+    );
+    _isMonitoring = false;
+    startMonitoring(interval: _pollInterval);
+  }
+
   void startMonitoring({Duration interval = const Duration(seconds: 1)}) {
     if (_isMonitoring) return;
 
     _isMonitoring = true;
-    _timer = Timer.periodic(interval, (_) => _checkClipboard());
+    _pollInterval = interval;
+    _startPollTimer();
     // Failguard: independently of the capture timer, verify that a pass is not
     // stuck. A periodic timer alone cannot recover from an await that never
     // completes — this one can, and it reports loudly when it does.
-    _watchdogTimer = Timer.periodic(_watchdogTick, (_) => _checkForWedgedPass());
+    _watchdogTimer = Timer.periodic(_watchdogTick, (_) {
+      _checkForWedgedPass();
+      _checkPollTimerAlive();
+    });
     DiagnosticsService.instance.info(
       'clipboard',
       'Clipboard capture watcher started '
@@ -237,6 +284,32 @@ class ClipboardService {
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
     _isMonitoring = false;
+  }
+
+  Duration _pollInterval = const Duration(seconds: 1);
+
+  void _startPollTimer() {
+    _timer?.cancel();
+    _lastPollAt = DateTime.now();
+    _timer = Timer.periodic(_pollInterval, (_) => _checkClipboard());
+  }
+
+  /// Recreates the poll timer when the pasteboard has not been polled for
+  /// [_pollSilenceLimit]. The watchdog only frees a wedged pass; this restarts
+  /// the timer that drives captures, so a dead timer cannot silently stop
+  /// recording. The cause is logged with its reason.
+  void _checkPollTimerAlive() {
+    if (!_isMonitoring) return;
+    final last = _lastPollAt;
+    if (last == null) return;
+    final silentFor = DateTime.now().difference(last);
+    if (silentFor < _pollSilenceLimit) return;
+    _registerFailure(
+      'Capture poll timer was silent for ${silentFor.inSeconds}s; '
+      'recreated the timer. Copies made during this interval may be missing.',
+      null,
+    );
+    _startPollTimer();
   }
 
   /// Releases the in-flight pass when it has stopped making progress for far
@@ -305,6 +378,7 @@ class ClipboardService {
   }
 
   Future<void> _checkClipboard() async {
+    _lastPollAt = DateTime.now();
     if (_isProcessingClipboard) return;
     _isProcessingClipboard = true;
     _passStartedAt = DateTime.now();
@@ -481,6 +555,7 @@ class ClipboardService {
       DataReader reader, FileFormat format, String extension) async {
     print('📸 Found $extension image on clipboard, attempting to read...');
     final completer = Completer<Uint8List?>();
+    ReadProgress? readProgress;
 
     // The stream callback and its onError can both fire; completing a
     // Completer twice throws StateError inside the pasteboard callback, which
@@ -489,7 +564,7 @@ class ClipboardService {
       if (!completer.isCompleted) completer.complete(value);
     }
 
-    reader.getFile(format, (file) async {
+    readProgress = reader.getFile(format, (file) async {
       try {
         final stream = file.getStream();
         final chunks = <int>[];
@@ -504,13 +579,24 @@ class ClipboardService {
           finish(null);
         }
       } catch (e) {
-        print('❌ Error reading image file stream: $e');
+        DiagnosticsService.instance.error(
+            'clipboard', 'Native image file stream failed for $extension',
+            error: e);
         finish(null);
       }
     }, onError: (error) {
-      print('❌ Error getting file from clipboard reader: $error');
+      DiagnosticsService.instance.error(
+          'clipboard', 'Native image reader callback failed for $extension',
+          error: error);
       finish(null);
     });
+    if (readProgress == null) {
+      DiagnosticsService.instance.error(
+          'clipboard',
+          'Native image reader returned no progress handle for $extension; '
+          'clipboard advertised the format but the reader could not open it');
+      finish(null);
+    }
 
     // Hard timeout: if the pasteboard file provider never fires either
     // callback, waiting forever would leave _isProcessingClipboard stuck
@@ -518,7 +604,11 @@ class ClipboardService {
     // 2026-11-11: no items ingested for 16 days after a wedged read).
     final imageData = await completer.future.timeout(const Duration(seconds: 5),
         onTimeout: () {
-      print('⚠️ Image read timed out after 5s; skipping');
+      readProgress?.cancel();
+      DiagnosticsService.instance.error(
+          'clipboard',
+          'Native image reader timed out after 5s for $extension; '
+          'requested cancellation. Check macOS pasteboard/Files provider availability.');
       return null;
     });
     if (imageData != null && imageData.isNotEmpty) {

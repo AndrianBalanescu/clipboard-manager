@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../providers/clipboard_provider.dart';
 import '../services/diagnostics_service.dart';
+import '../services/notification_service.dart';
 import '../services/statistics_service.dart';
 import '../utils/content_type_detector.dart';
 import '../utils/theme.dart';
@@ -310,6 +311,18 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
                     onPressed: _copyAll,
                   ),
                   IconButton(
+                    tooltip: 'Test macOS notification delivery',
+                    icon: const Icon(Icons.notifications_active_outlined,
+                        size: 15),
+                    onPressed: () async {
+                      await NotificationService.instance.ensurePermission();
+                      await NotificationService.instance.show(
+                        title: 'Clipboard Manager notifications',
+                        body: 'Notifications are working. Capture and storage failures will alert you here.',
+                      );
+                    },
+                  ),
+                  IconButton(
                     tooltip: 'Clear all buffers',
                     icon: const Icon(Icons.delete_sweep_rounded, size: 16),
                     onPressed: () => _service.clearAll(),
@@ -354,125 +367,39 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
   }
 
   Widget _buildClipboardGroup(ClipboardProvider cp, bool isDark) {
-    final stats = StatisticsService(
+    final pb = cp.pocketBaseService;
+    // Database-wide counters fetched from PocketBase; falls back to the
+    // in-memory page when the queries fail (server restarting, etc.).
+    final fallback = StatisticsService(
       items: cp.items,
       tags: cp.tags.map((t) => t.name).toList(),
     );
-    final breakdown = stats.contentTypeBreakdown;
-    final cs = cp.clipboardService;
-
-    final cards = <(String, String, IconData, Color)>[
-      (
-        'Clips',
-        '${stats.totalItems}',
-        Icons.content_copy_outlined,
-        AppTheme.primaryColor
-      ),
-      (
-        'Copy events',
-        '${stats.totalCopyEvents}',
-        Icons.copy_all_outlined,
-        const Color(0xFF4C8DFF)
-      ),
-      (
-        'Favorites',
-        '${stats.favoritedCount}',
-        Icons.star_outline,
-        const Color(0xFFF0A93B)
-      ),
-      (
-        'AI analyzed',
-        '${stats.aiAnalyzedCount}',
-        Icons.auto_awesome_outlined,
-        AppTheme.emeraldColor
-      ),
-      (
-        'Tags',
-        '${cp.tags.length}',
-        Icons.label_outline_rounded,
-        AppTheme.primaryColor
-      ),
-      (
-        'Text stored',
-        _fmtBytes(stats.totalTextSizeBytes),
-        Icons.sd_storage_outlined,
-        AppTheme.primaryColor
-      ),
-      (
-        'Capture',
-        cs.isCaptureHealthy ? 'Healthy' : '${cs.consecutiveFailures} fails',
-        cs.isCaptureHealthy
-            ? Icons.check_circle_outline_rounded
-            : Icons.error_outline_rounded,
-        cs.isCaptureHealthy ? AppTheme.emeraldColor : Colors.redAccent,
-      ),
-      (
-        'Last clip',
-        cs.lastSuccessfulSaveAt == null
-            ? '—'
-            : _fmtTime(cs.lastSuccessfulSaveAt!),
-        Icons.schedule_send_outlined,
-        AppTheme.primaryColor,
-      ),
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Padding(
-          padding: EdgeInsets.only(top: 4, bottom: 8),
-          child: Text(
-            'CLIPBOARD',
-            style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.6,
-              color: AppTheme.textSecondary,
-            ),
-          ),
-        ),
-        Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          children: cards
-              .map((c) => _StatCard(
-                    label: c.$1,
-                    value: c.$2,
-                    icon: c.$3,
-                    color: c.$4,
-                    isDark: isDark,
-                  ))
-              .toList(),
-        ),
-        const SizedBox(height: 10),
-        _BreakdownCard(
-          title: 'Content types',
+    return FutureBuilder<Map<String, int>>(
+      future: pb.getSidebarStats(favoritesTagId: cp.favoritesTagId),
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          debugPrint('Diagnostics sidebar stats failed: ${snapshot.error}');
+        }
+        final db = snapshot.data;
+        final total = db?['total'] ?? fallback.totalItems;
+        final copies = db?['copies'] ?? fallback.totalCopyEvents;
+        final favorites = db?['favorites'] ?? fallback.favoritedCount;
+        final aiCount = db?['aiAnalyzed'] ?? fallback.aiAnalyzedCount;
+        final cs = cp.clipboardService;
+        return _ClipboardGroupContent(
+          cp: cp,
           isDark: isDark,
-          data: {
-            for (final entry in breakdown.entries)
-              _contentTypeLabel(entry.key): entry.value,
-          },
-          emptyText: 'No clips in memory yet.',
-        ),
-      ],
+          total: total,
+          copies: copies,
+          favorites: favorites,
+          aiCount: aiCount,
+          fallbackBreakdown: fallback.contentTypeBreakdown,
+          captureHealthy: cs.isCaptureHealthy,
+          captureFailures: cs.consecutiveFailures,
+          lastClipAt: cs.lastSuccessfulSaveAt,
+        );
+      },
     );
-  }
-
-  static String _contentTypeLabel(ContentType type) {
-    switch (type) {
-      case ContentType.plain:
-        return 'Text';
-      case ContentType.url:
-        return 'URLs';
-      case ContentType.code:
-        return 'Code';
-      case ContentType.json:
-        return 'JSON';
-      case ContentType.email:
-        return 'Email';
-      case ContentType.filePath:
-        return 'Files';
-    }
   }
 
   Widget _buildStats(bool isDark) {
@@ -727,7 +654,139 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
   }
 }
 
-// ────────────────────────── Shared bits ──────────────────────────
+class _ClipboardGroupContent extends StatelessWidget {
+  const _ClipboardGroupContent({
+    required this.cp,
+    required this.isDark,
+    required this.total,
+    required this.copies,
+    required this.favorites,
+    required this.aiCount,
+    required this.fallbackBreakdown,
+    required this.captureHealthy,
+    required this.captureFailures,
+    required this.lastClipAt,
+  });
+
+  final ClipboardProvider cp;
+  final bool isDark;
+  final int total;
+  final int copies;
+  final int favorites;
+  final int aiCount;
+  final Map<ContentType, int> fallbackBreakdown;
+  final bool captureHealthy;
+  final int captureFailures;
+  final DateTime? lastClipAt;
+
+  static String _contentTypeLabel(ContentType type) {
+    switch (type) {
+      case ContentType.plain:
+        return 'Text';
+      case ContentType.url:
+        return 'URLs';
+      case ContentType.code:
+        return 'Code';
+      case ContentType.json:
+        return 'JSON';
+      case ContentType.email:
+        return 'Email';
+      case ContentType.filePath:
+        return 'Files';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cards = <(String, String, IconData, Color)>[
+      (
+        'Clips',
+        total == 1000 || total == 500 ? '$total+' : '$total',
+        Icons.content_copy_outlined,
+        AppTheme.primaryColor,
+      ),
+      (
+        'Copy events',
+        copies == 1000 || copies == 500 ? '$copies+' : '$copies',
+        Icons.copy_all_outlined,
+        const Color(0xFF4C8DFF),
+      ),
+      (
+        'Favorites',
+        '$favorites',
+        Icons.star_outline,
+        const Color(0xFFF0A93B),
+      ),
+      (
+        'AI analyzed',
+        '$aiCount',
+        Icons.auto_awesome_outlined,
+        AppTheme.emeraldColor,
+      ),
+      (
+        'Tags',
+        '${cp.tags.length}',
+        Icons.label_outline_rounded,
+        AppTheme.primaryColor,
+      ),
+      (
+        'Capture',
+        captureHealthy ? 'Healthy' : '$captureFailures fails',
+        captureHealthy
+            ? Icons.check_circle_outline_rounded
+            : Icons.error_outline_rounded,
+        captureHealthy ? AppTheme.emeraldColor : Colors.redAccent,
+      ),
+      (
+        'Last clip',
+        lastClipAt == null ? '—' : _fmtTime(lastClipAt!),
+        Icons.schedule_send_outlined,
+        AppTheme.primaryColor,
+      ),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(top: 4, bottom: 8),
+          child: Text(
+            'CLIPBOARD',
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.6,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+        ),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: cards
+              .map((c) => _StatCard(
+                    label: c.$1,
+                    value: c.$2,
+                    icon: c.$3,
+                    color: c.$4,
+                    isDark: isDark,
+                  ))
+              .toList(),
+        ),
+        const SizedBox(height: 10),
+        _BreakdownCard(
+          title: 'Content types',
+          isDark: isDark,
+          data: {
+            for (final entry in fallbackBreakdown.entries)
+              _contentTypeLabel(entry.key): entry.value,
+          },
+          emptyText: 'No clips in memory yet.',
+        ),
+      ],
+    );
+  }
+}
 
 class _TabChip extends StatelessWidget {
   const _TabChip({

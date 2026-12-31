@@ -115,6 +115,14 @@ class ClipboardFilterPanel extends StatelessWidget {
               }).toList(),
             ),
             const SizedBox(height: 12),
+            if (provider.filterAiTag != null) ...[
+              const Text('Active AI tag'),
+              InputChip(
+                label: Text(provider.filterAiTag!),
+                onDeleted: () => provider.setFilterAiTag(null),
+              ),
+              const SizedBox(height: 8),
+            ],
             const Text('Tags',
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
             const SizedBox(height: 6),

@@ -447,6 +447,21 @@ routerAdd("GET", "/api/ai/backfill", (e) => {
   }
 });
 
+routerAdd("GET", "/api/ai/coverage", (e) => {
+  if (!e.auth) {
+    return e.json(401, { error: "Authentication required." });
+  }
+  if (e.auth.collection().name !== "_superusers") {
+    return e.json(403, { error: "Only the superuser service account can read analysis coverage." });
+  }
+  const utils = require(`${__hooks}/utils.js`);
+  try {
+    return e.json(200, utils.getAiAnalysisCoverage());
+  } catch (err) {
+    return e.json(500, { error: `coverage read failed: ${err && err.message ? err.message : err}` });
+  }
+});
+
 routerAdd("POST", "/api/ai/backfill/cancel", (e) => {
   if (!e.auth) {
     return e.json(401, { error: "Authentication required." });

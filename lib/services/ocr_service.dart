@@ -17,14 +17,17 @@ class OcrService {
     if (!isSupported) return null;
 
     try {
+      // Must match the macOS handler in AppDelegate.swift, which only
+      // implements "recognizeText" — any other name answers
+      // FlutterMethodNotImplemented and OCR silently returns null.
       final result = await _channel.invokeMethod<String>(
-        'extractText',
+        'recognizeText',
         {'imageBytes': imageBytes},
       );
       return result;
     } catch (e) {
       debugPrint('OCR extraction error: $e');
-      return null;
+      rethrow;
     }
   }
 }

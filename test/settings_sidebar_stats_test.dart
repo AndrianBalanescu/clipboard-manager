@@ -12,6 +12,17 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakePb extends PocketBaseService {
+  Map<String, int> sidebarStats = const {
+    'total': 3,
+    'copies': 5,
+    'favorites': 1,
+    'aiAnalyzed': 2,
+  };
+
+  @override
+  Future<Map<String, int>> getSidebarStats({String? favoritesTagId}) async =>
+      sidebarStats;
+
   @override
   Future<void> initialize({String? url, String? dataDir}) async {}
 
@@ -88,9 +99,11 @@ void main() {
 
   Future<void> pumpSettings(
     WidgetTester tester,
-    ClipboardProvider provider,
-  ) async {
-    final pb = _FakePb();
+    ClipboardProvider provider, {
+    Map<String, int>? serverStats,
+  }) async {
+    final pb = provider.pocketBaseService as _FakePb;
+    if (serverStats != null) pb.sidebarStats = serverStats;
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -168,19 +181,26 @@ void main() {
     }
   });
 
-  testWidgets('sidebar statistics update when history changes', (tester) async {
+  testWidgets('sidebar statistics come from the full database, not loaded pages',
+      (tester) async {
+    // Seed a single item locally but tell the server there are 612 — the
+    // sidebar must show the database total, not the loaded page count.
     final provider = seededProvider();
-    await pumpSettings(tester, provider);
+    provider.setItemsForTest(provider.items.take(1).toList());
+    await pumpSettings(tester, provider, serverStats: const {
+      'total': 612,
+      'copies': 1400,
+      'favorites': 12,
+      'aiAnalyzed': 590,
+    });
 
-    expect(_sidebarStatValue(tester, 'Items'), expectedItems);
-
-    provider.setItemsForTest([...provider.items, _item(id: 'd')]);
-    await tester.pumpAndSettle();
-
-    expect(_sidebarStatValue(tester, 'Items'), expectedItems + 1);
+    expect(_sidebarStatValue(tester, 'Items'), 612);
+    expect(_sidebarStatValue(tester, 'Copies'), 1400);
+    expect(_sidebarStatValue(tester, 'Favorites'), 12);
+    expect(_sidebarStatValue(tester, 'AI analyzed'), 590);
   });
 
-  testWidgets('sidebar statistics explain the in-memory scope', (tester) async {
+  testWidgets('sidebar statistics explain the database-wide scope', (tester) async {
     final provider = seededProvider();
     await pumpSettings(tester, provider);
 
@@ -192,6 +212,6 @@ void main() {
           )
           .first,
     );
-    expect(tooltip.message, contains('currently kept in memory'));
+    expect(tooltip.message, contains('entire PocketBase clipboard collection'));
   });
 }

@@ -19,8 +19,9 @@ class _FakePocketBase extends PocketBaseService {
 
   @override
   Future<UnsubscribeFunc> subscribeAppLogs(
-    void Function(Map<String, dynamic> record) callback,
-  ) async {
+    void Function(Map<String, dynamic> record) callback, {
+    void Function()? onDisconnect,
+  }) async {
     subscribeCalls++;
     onRecord = callback;
     return () async {};
@@ -158,8 +159,9 @@ class _FailingBackfillPocketBase extends PocketBaseService {
 
   @override
   Future<UnsubscribeFunc> subscribeAppLogs(
-    void Function(Map<String, dynamic> record) callback,
-  ) async {
+    void Function(Map<String, dynamic> record) callback, {
+    void Function()? onDisconnect,
+  }) async {
     subscribeCalls++;
     return () async {};
   }

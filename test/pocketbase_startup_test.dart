@@ -139,5 +139,6 @@ echo "never reached"
         reason: 'a slow legacy copy must not hold up app startup',
       );
     });
+
   });
 }
