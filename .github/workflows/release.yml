@@ -108,7 +108,7 @@ jobs:
             | Platform | File | Notes |
             |---|---|---|
             | macOS (Apple Silicon + Intel) | `clipboard-manager-*-macos.zip` | Unsigned — right-click → Open on first launch |
-            | Linux x64 | `clipboard-manager-*-linux-x64.tar.gz` | Extract, `./run.sh` (needs GTK3) |
+            | Linux x64 | `clipboard-manager-*-linux-x64.tar.gz` | Extract, `./run.sh` (needs GTK3 and `libkeybinder-3.0-0`) |
             | Windows x64 | `clipboard-manager-*-windows-x64.zip` | Extract, run `clipboard_manager.exe` |
 
             ## First launch
