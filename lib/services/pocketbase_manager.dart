@@ -91,6 +91,22 @@ class PocketBaseManager {
     return false;
   }
 
+  /// Writes the port this process actually serves on so the client (and the
+  /// Settings engine, a separate isolate) can connect to it. Called on every
+  /// successful start AND on adoption: a server adopted from an earlier run may
+  /// already be on a fallback port, and a stale file would point at the wrong
+  /// one.
+  Future<void> _persistPort() async {
+    final dataDir = _dataDir;
+    if (dataDir == null) return;
+    try {
+      final portFile = File(path.join(path.dirname(dataDir), '.pb_port'));
+      await portFile.writeAsString(_activePort);
+    } catch (e) {
+      print('⚠️ Could not persist PocketBase port: $e');
+    }
+  }
+
   /// Finds a free loopback port to serve on when the preferred one is taken.
   Future<String?> _findFreePort() async {
     for (var candidate = 18099; candidate < 18150; candidate++) {
@@ -105,17 +121,6 @@ class PocketBaseManager {
       }
     }
     return null;
-  }
-
-  Future<bool> _waitForPortRelease({
-    Duration timeout = const Duration(seconds: 12),
-  }) async {
-    final deadline = DateTime.now().add(timeout);
-    while (DateTime.now().isBefore(deadline)) {
-      if (!await isServerRunning()) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 400));
-    }
-    return !await isServerRunning();
   }
 
   /// Detect system architecture (arm64 or amd64)
@@ -655,11 +660,6 @@ class PocketBaseManager {
   /// [maxRetries] - Maximum number of retry attempts (default: 1)
   Future<bool> startServer(
       {bool createSuperuser = true, int maxRetries = 1}) async {
-    // Every attempt starts from the preferred port; only a proven collision
-    // moves us off it. Without this a port picked in an earlier run would
-    // linger in memory and be probed forever.
-    _activePort = _defaultPort;
-
     if (_isRunning) {
       print('⚠️ PocketBase is already running (this instance)');
       return true;
@@ -674,6 +674,7 @@ class PocketBaseManager {
       // installed app silently read the wrong clipboard history.
       final ownsListener = await _serverUsesDataDir(_dataDir!);
       if (ownsListener) {
+        await _persistPort();
         print('✅ PocketBase server for $_dataDir is already running on '
             'port $_activePort');
         _isRunning = true;
@@ -683,16 +684,16 @@ class PocketBaseManager {
 
       print('⚠️ Port $_activePort is occupied by PocketBase using another '
           'data directory; refusing to show an unrelated clipboard history.');
-      if (!await _waitForPortRelease()) {
-        final free = await _findFreePort();
-        if (free == null) {
-          print('⚠️ Could not restart PocketBase for $_dataDir: port '
-              '$_defaultPort is in use and no free port could be found.');
-          return false;
-        }
-        print('ℹ️ Port $_activePort stayed busy; using free port $free instead.');
-        _activePort = free;
+      // A foreign listener will not go away by itself, so waiting for the
+      // port to free is 12s of dead time. Pick a free port immediately.
+      final free = await _findFreePort();
+      if (free == null) {
+        print('⚠️ Could not start PocketBase for $_dataDir: port '
+            '$_defaultPort is in use and no free port could be found.');
+        return false;
       }
+      print('ℹ️ Port $_activePort stayed busy; using free port $free instead.');
+      _activePort = free;
     }
 
     if (_pocketBasePath == null) {
@@ -860,12 +861,7 @@ class PocketBaseManager {
         _startWatchdog();
         // Record the port we actually bound so the Flutter client and the
         // Settings engine (a separate isolate) connect to the same server.
-        try {
-          final portFile = File(path.join(path.dirname(_dataDir!), '.pb_port'));
-          await portFile.writeAsString(_activePort);
-        } catch (e) {
-          print('⚠️ Could not persist PocketBase port: $e');
-        }
+        await _persistPort();
         print('✅ PocketBase server started successfully');
         print('   Admin UI: http://127.0.0.1:$_activePort/_/');
         print('   API: http://127.0.0.1:$_activePort/api/');
