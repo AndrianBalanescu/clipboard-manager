@@ -227,7 +227,7 @@ class _TodosScreenState extends State<TodosScreen> {
           ),
           const SizedBox(height: 8),
           const Text(
-            'Use the ⚡ menu on a clip, or add one here.',
+            'Use the tag menu on a clip, or add one here.',
             style: TextStyle(color: AppTheme.textFaint, fontSize: 12),
           ),
           const SizedBox(height: 12),
