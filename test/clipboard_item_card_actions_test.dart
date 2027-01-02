@@ -371,63 +371,17 @@ void main() {
     }
   });
 
-  testWidgets('footer action buttons are pinned to the right edge',
-      (tester) async {
-    final pb = _FakePb();
-    // Plain prose: no Dev Tools, so this is the exact layout from the bug
-    // report where the buttons floated in the middle of the footer.
-    final item = _item(text: 'plain prose with no transform at all');
-    final provider = await providerFor(pb, item);
-
-    await tester.pumpWidget(
-      MultiProvider(
-        providers: [
-          ChangeNotifierProvider<SettingsProvider>(
-            create: (_) => SettingsProvider(pb),
-          ),
-          ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
-        ],
-        child: MaterialApp(
-          home: Scaffold(
-            body: SizedBox(
-              // Wide card: the bug only showed when there was free space to
-              // split between the date's Flexible and the Spacer.
-              width: 600,
-              height: 260,
-              child: ClipboardItemCard(
-                item: item,
-                isGridView: true,
-                onCopy: () {},
-                onDetail: () {},
-                onEdit: () {},
-                onDelete: () {},
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final cardRight = tester.getRect(find.byType(ClipboardItemCard)).right;
-    final deleteRight = tester.getRect(find.byIcon(Icons.delete_outline)).right;
-    final tagLeft = tester.getRect(find.byIcon(Icons.label_outline)).left;
-
-    // Delete sits inside the card's right padding (6px) — not a third of the
-    // way in, which is what Flexible + Spacer produced.
-    expect(cardRight - deleteRight, lessThan(14));
-    // And the group starts in the right-hand portion of the card.
-    expect(tagLeft, greaterThan(cardRight * 0.5));
-  });
-
-  testWidgets('footer does not overflow at narrow card widths', (tester) async {
-    // The alignment fix replaced Flexible+Spacer with one Expanded, which now
-    // takes all the free space. At narrow widths the date must ellipsize
-    // instead of pushing the buttons out of the card.
-    for (final width in [120.0, 160.0, 220.0, 300.0, 420.0]) {
+  // Both view modes: grid cells are 20px with 6px card padding, list cells are
+  // 22px with 8px padding, so the right inset differs (≈6px vs ≈13px) and each
+  // mode has to be checked on its own.
+  for (final isGridView in [true, false]) {
+    final mode = isGridView ? 'grid' : 'list';
+    testWidgets('footer action buttons are pinned to the right edge ($mode)',
+        (tester) async {
       final pb = _FakePb();
-      final item = _item(text: 'plain prose text that is fairly long to force '
-          'the date to ellipsize at small widths');
+      // Plain prose: no Dev Tools, so this is the exact layout from the bug
+      // report where the buttons floated in the middle of the footer.
+      final item = _item(text: 'plain prose with no transform at all');
       final provider = await providerFor(pb, item);
 
       await tester.pumpWidget(
@@ -441,11 +395,13 @@ void main() {
           child: MaterialApp(
             home: Scaffold(
               body: SizedBox(
-                width: width,
+                // Wide card: the bug only showed when there was free space to
+                // split between the date's Flexible and the Spacer.
+                width: 600,
                 height: 260,
                 child: ClipboardItemCard(
                   item: item,
-                  isGridView: true,
+                  isGridView: isGridView,
                   onCopy: () {},
                   onDetail: () {},
                   onEdit: () {},
@@ -458,8 +414,65 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull,
-          reason: 'card width $width must not overflow the footer');
+      final cardRight = tester.getRect(find.byType(ClipboardItemCard)).right;
+      final deleteRight =
+          tester.getRect(find.byIcon(Icons.delete_outline)).right;
+      final tagLeft = tester.getRect(find.byIcon(Icons.label_outline)).left;
+
+      // Delete sits inside the card's right padding — not a third of the way
+      // in, which is what Flexible + Spacer produced.
+      expect(cardRight - deleteRight, lessThan(14),
+          reason: '$mode footer must end at the card edge');
+      // And the group starts in the right-hand portion of the card.
+      expect(tagLeft, greaterThan(cardRight * 0.5));
+    });
+  }
+
+  testWidgets('footer does not overflow at narrow card widths', (tester) async {
+    // The alignment fix replaced Flexible+Spacer with one Expanded, which now
+    // takes all the free space. At narrow widths the date must ellipsize
+    // instead of pushing the buttons out of the card.
+    for (final isGridView in [true, false]) {
+      for (final width in [120.0, 160.0, 220.0, 300.0, 420.0]) {
+        final pb = _FakePb();
+        final item = _item(text: 'plain prose text that is fairly long to force '
+            'the date to ellipsize at small widths');
+        final provider = await providerFor(pb, item);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<SettingsProvider>(
+                create: (_) => SettingsProvider(pb),
+              ),
+              ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: SizedBox(
+                  width: width,
+                  height: 260,
+                  child: ClipboardItemCard(
+                    item: item,
+                    isGridView: isGridView,
+                    onCopy: () {},
+                    onDetail: () {},
+                    onEdit: () {},
+                    onDelete: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: 'card width $width must not overflow the footer',
+        );
+      }
     }
   });
 
