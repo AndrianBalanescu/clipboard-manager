@@ -7,6 +7,7 @@ import '../models/dock_layout.dart';
 import '../providers/clipboard_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/view_provider.dart';
+import '../providers/todo_provider.dart';
 import '../services/clipboard_service.dart';
 import '../utils/theme.dart';
 import '../widgets/clipboard_filter_panel.dart';
@@ -968,13 +969,16 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
   }
 
   Widget _buildLibraryMenu(BuildContext context, bool isDark) {
+    // Optional: the settings/secondary trees do not register TodoProvider.
+    // A missing provider must degrade to "no badge", never throw in build.
+    final openTodos = context.watch<TodoProvider?>()?.openCount ?? 0;
     return PopupMenuButton<String>(
       tooltip: "Library: tags, snippets, todos and statistics",
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 160),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-      itemBuilder: (_) => const [
-        PopupMenuItem<String>(
+      itemBuilder: (_) => [
+        const PopupMenuItem<String>(
           value: "tags",
           height: 36,
           child: Row(children: [
@@ -983,7 +987,7 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             Text("Tags", style: TextStyle(fontSize: 12.5)),
           ]),
         ),
-        PopupMenuItem<String>(
+        const PopupMenuItem<String>(
           value: "snippets",
           height: 36,
           child: Row(children: [
@@ -996,12 +1000,23 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
           value: "todos",
           height: 36,
           child: Row(children: [
-            Icon(Icons.checklist_rtl, size: 15),
-            SizedBox(width: 8),
-            Text("Todos", style: TextStyle(fontSize: 12.5)),
+            const Icon(Icons.checklist_rtl, size: 15),
+            const SizedBox(width: 8),
+            const Text("Todos", style: TextStyle(fontSize: 12.5)),
+            if (openTodos > 0) ...[
+              const SizedBox(width: 6),
+              Text(
+                '$openTodos',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.primaryColor,
+                ),
+              ),
+            ],
           ]),
         ),
-        PopupMenuItem<String>(
+        const PopupMenuItem<String>(
           value: "statistics",
           height: 36,
           child: Row(children: [
@@ -1010,7 +1025,7 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             Text("Statistics", style: TextStyle(fontSize: 12.5)),
           ]),
         ),
-        PopupMenuItem<String>(
+        const PopupMenuItem<String>(
           value: "cleanup",
           height: 36,
           child: Row(children: [
@@ -1020,7 +1035,7 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             Text("Clean & Cluster", style: TextStyle(fontSize: 12.5)),
           ]),
         ),
-        PopupMenuItem<String>(
+        const PopupMenuItem<String>(
           value: "workspaces",
           height: 36,
           child: Row(children: [
@@ -1029,8 +1044,8 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             Text("Workspaces", style: TextStyle(fontSize: 12.5)),
           ]),
         ),
-        PopupMenuDivider(height: 8),
-        PopupMenuItem<String>(
+        const PopupMenuDivider(height: 8),
+        const PopupMenuItem<String>(
           value: "smart",
           height: 36,
           child: Row(children: [

@@ -12,6 +12,7 @@ import 'package:clipboard_manager/services/clipboard_service.dart';
 import 'package:clipboard_manager/services/pocketbase_service.dart';
 import 'package:clipboard_manager/providers/snippet_provider.dart';
 import 'package:clipboard_manager/providers/todo_provider.dart';
+import 'package:clipboard_manager/models/todo_item.dart';
 import 'package:clipboard_manager/widgets/clipboard_filter_panel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -20,6 +21,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakePb extends PocketBaseService {
+  List<TodoItem> todos = [];
+
   @override
   Future<void> initialize({String? url, String? dataDir}) async {}
 
@@ -60,6 +63,9 @@ class _FakePb extends PocketBaseService {
     String? search,
   }) async =>
       [];
+
+  @override
+  Future<List<TodoItem>> getTodos() async => todos;
 }
 
 class _FakeClipboard extends ClipboardService {
@@ -161,6 +167,54 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(TodosScreen), findsOneWidget);
+  });
+
+  testWidgets('Library menu shows the number of open tasks', (tester) async {
+    tester.view.physicalSize = const Size(1728, 414);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final now = DateTime.now();
+    final pb = _FakePb()
+      ..todos = [
+        TodoItem(
+            id: 't1', title: 'open', createdAt: now, updatedAt: now),
+        TodoItem(
+            id: 't2', title: 'doing',
+            status: TodoStatus.doing, createdAt: now, updatedAt: now),
+        TodoItem(
+            id: 't3', title: 'done',
+            status: TodoStatus.done, createdAt: now, updatedAt: now),
+      ];
+    final cp = ClipboardProvider(pb, _FakeClipboard(pb));
+    final todos = TodoProvider(pb);
+    await todos.loadTodos();
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<ClipboardProvider>.value(value: cp),
+          ChangeNotifierProvider<SettingsProvider>(
+            create: (_) => SettingsProvider(pb),
+          ),
+          ChangeNotifierProvider<ViewProvider>(create: (_) => ViewProvider()),
+          ChangeNotifierProvider<SnippetProvider>(
+            create: (_) => SnippetProvider(pb),
+          ),
+          ChangeNotifierProvider<TodoProvider>.value(value: todos),
+        ],
+        child: const MaterialApp(home: HomeScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.library_books_outlined));
+    await tester.pumpAndSettle();
+
+    // Two open tasks (open + doing); the done one does not count.
+    expect(find.text('Todos'), findsOneWidget);
+    expect(find.text('2'), findsOneWidget);
   });
 
   testWidgets('footer survives the narrow vertical side dock without overflow',
