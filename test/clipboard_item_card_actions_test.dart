@@ -420,6 +420,49 @@ void main() {
     expect(tagLeft, greaterThan(cardRight * 0.5));
   });
 
+  testWidgets('footer does not overflow at narrow card widths', (tester) async {
+    // The alignment fix replaced Flexible+Spacer with one Expanded, which now
+    // takes all the free space. At narrow widths the date must ellipsize
+    // instead of pushing the buttons out of the card.
+    for (final width in [120.0, 160.0, 220.0, 300.0, 420.0]) {
+      final pb = _FakePb();
+      final item = _item(text: 'plain prose text that is fairly long to force '
+          'the date to ellipsize at small widths');
+      final provider = await providerFor(pb, item);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<SettingsProvider>(
+              create: (_) => SettingsProvider(pb),
+            ),
+            ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: width,
+                height: 260,
+                child: ClipboardItemCard(
+                  item: item,
+                  isGridView: true,
+                  onCopy: () {},
+                  onDetail: () {},
+                  onEdit: () {},
+                  onDelete: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull,
+          reason: 'card width $width must not overflow the footer');
+    }
+  });
+
   testWidgets('Dev Tools button is hidden when no transform applies',
       (tester) async {
     final pb = _FakePb();
