@@ -1,8 +1,10 @@
 import 'package:clipboard_manager/models/clipboard_group.dart';
 import 'package:clipboard_manager/models/clipboard_item.dart';
+import 'package:clipboard_manager/models/todo_item.dart';
 import 'package:clipboard_manager/models/tag.dart';
 import 'package:clipboard_manager/providers/clipboard_provider.dart';
 import 'package:clipboard_manager/providers/settings_provider.dart';
+import 'package:clipboard_manager/providers/todo_provider.dart';
 import 'package:clipboard_manager/services/clipboard_service.dart';
 import 'package:clipboard_manager/services/pocketbase_service.dart';
 import 'package:clipboard_manager/widgets/clipboard_item_card.dart';
@@ -72,6 +74,34 @@ class _FakePb extends PocketBaseService {
     String? search,
   }) async =>
       [];
+
+  final List<Map<String, dynamic>> todoCreates = [];
+
+  @override
+  Future<TodoItem> createTodo({
+    required String title,
+    String content = '',
+    TodoStatus status = TodoStatus.open,
+    DateTime? dueAt,
+    int priority = 0,
+    double? sortOrder,
+    String? clipId,
+  }) async {
+    todoCreates.add({
+      'title': title,
+      'content': content,
+      'clip_id': clipId,
+    });
+    final now = DateTime.now();
+    return TodoItem(
+      id: 'todo_${todoCreates.length}',
+      title: title,
+      content: content,
+      clipId: clipId,
+      createdAt: now,
+      updatedAt: now,
+    );
+  }
 }
 
 class _FakeClipboard extends ClipboardService {
@@ -164,6 +194,48 @@ void main() {
         ),
       ),
     );
+  }
+
+  /// Same card, mounted under a TodoProvider (the real app tree always has one).
+  Widget wrapWithTodos(
+    _FakePb pb,
+    ClipboardProvider provider,
+    ClipboardItem item,
+  ) {
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<SettingsProvider>(
+          create: (_) => SettingsProvider(pb),
+        ),
+        ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+        ChangeNotifierProvider<TodoProvider>(
+          create: (_) => TodoProvider(pb),
+        ),
+      ],
+      child: MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 360,
+            height: 260,
+            child: ClipboardItemCard(
+              item: item,
+              isGridView: true,
+              onCopy: () {},
+              onDetail: () {},
+              onEdit: () {},
+              onDelete: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> openQuickActions(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('Quick Actions'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
   }
 
   testWidgets('card tag menu assigns an existing tag', (tester) async {
@@ -322,5 +394,43 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byIcon(Icons.auto_fix_high_rounded), findsOneWidget);
+  });
+
+  testWidgets('quick actions Add to TODO snapshots the clip content',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item(text: 'first line\nsecond line');
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrapWithTodos(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await openQuickActions(tester);
+    await tester.tap(find.text('Add to TODO'));
+    await tester.pumpAndSettle();
+
+    expect(pb.todoCreates, hasLength(1));
+    expect(pb.todoCreates.single['title'], 'first line');
+    expect(pb.todoCreates.single['content'], 'first line\nsecond line');
+    expect(pb.todoCreates.single['clip_id'], 'item_1');
+  });
+
+  testWidgets('Add to TODO reports a missing provider instead of crashing',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item(text: 'plain text');
+    final provider = await providerFor(pb, item);
+
+    // wrap() omits the TodoProvider on purpose (older widget trees).
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await openQuickActions(tester);
+    await tester.tap(find.text('Add to TODO'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('TODO list unavailable in this window'), findsOneWidget);
+    expect(pb.todoCreates, isEmpty);
   });
 }
