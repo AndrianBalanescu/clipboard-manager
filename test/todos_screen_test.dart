@@ -25,6 +25,7 @@ class _FakePb extends PocketBaseService {
       status: data['status'] == null
           ? current.status
           : TodoStatus.fromWire(data['status']),
+      sortOrder: (data['sort_order'] as num?)?.toDouble() ?? current.sortOrder,
     );
     stored[index] = updated;
     return updated;
@@ -33,6 +34,29 @@ class _FakePb extends PocketBaseService {
   @override
   Future<void> deleteTodo(String id) async {
     stored.removeWhere((t) => t.id == id);
+  }
+
+  @override
+  Future<TodoItem> createTodo({
+    required String title,
+    String content = '',
+    TodoStatus status = TodoStatus.open,
+    DateTime? dueAt,
+    int priority = 0,
+    double? sortOrder,
+    String? clipId,
+  }) async {
+    final now = DateTime.now();
+    final item = TodoItem(
+      id: 'new_${stored.length}',
+      title: title,
+      content: content,
+      sortOrder: sortOrder ?? 0,
+      createdAt: now,
+      updatedAt: now,
+    );
+    stored.add(item);
+    return item;
   }
 }
 
@@ -58,7 +82,10 @@ TodoItem _task(
 }
 
 Widget _wrap(List<TodoItem> items) {
-  final pb = _FakePb(items);
+  return _wrapWith(_FakePb(items));
+}
+
+Widget _wrapWith(_FakePb pb) {
   return MultiProvider(
     providers: [
       ChangeNotifierProvider<TodoProvider>(create: (_) => TodoProvider(pb)),
@@ -116,19 +143,38 @@ void main() {
     expect(find.text('Finished thing'), findsOneWidget);
   });
 
-  testWidgets('two tasks in one section render through the reorderable list',
+  testWidgets('dragging a task updates the order and persists it',
       (tester) async {
-    await tester.pumpWidget(_wrap([
+    final pb = _FakePb([
       _task('a', 'Second by order', sortOrder: 0),
       _task('b', 'First by order', sortOrder: 1),
       _task('c', 'Third by order', sortOrder: 2),
-    ]));
+    ]);
+    await tester.pumpWidget(_wrapWith(pb));
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('Second by order'), findsOneWidget);
-    expect(find.text('First by order'), findsOneWidget);
     expect(find.byIcon(Icons.drag_handle), findsNWidgets(3));
+
+    // Drag the bottom task (index 2) up to the top of the section. The moves
+    // are incremental: a single jump does not produce the drag updates the
+    // reorderable list needs to start a drag.
+    final handles = find.byIcon(Icons.drag_handle);
+    final gesture = await tester.startGesture(tester.getCenter(handles.at(2)));
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 4; i++) {
+      await gesture.moveBy(const Offset(0, -30));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    // The persisted order changed: 'Third by order' is now first.
+    final ordered = List<TodoItem>.from(pb.stored)
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    expect(ordered.first.title, 'Third by order');
+    expect(ordered.map((t) => t.title).toList(),
+        ['Third by order', 'Second by order', 'First by order']);
   });
 
   testWidgets('empty list shows the empty state', (tester) async {
