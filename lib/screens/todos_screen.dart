@@ -3,8 +3,11 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../models/todo_item.dart';
+import '../models/clipboard_item.dart';
+import '../providers/clipboard_provider.dart';
 import '../providers/todo_provider.dart';
 import '../utils/theme.dart';
+import 'item_detail_screen.dart';
 
 /// The TODO view: tasks grouped into Overdue / Today / Upcoming / No date /
 /// Done. Each task holds a snapshot of its clipboard content, so it is not
@@ -443,12 +446,18 @@ class _TodoRow extends StatelessWidget {
             PopupMenuButton<String>(
               padding: EdgeInsets.zero,
               onSelected: (action) => _handleMenu(context, action),
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'copy', child: Text('Copy content')),
-                PopupMenuItem(value: 'edit', child: Text('Edit')),
-                PopupMenuItem(value: 'due', child: Text('Set due date…')),
-                PopupMenuItem(value: 'clear_due', child: Text('Clear due date')),
-                PopupMenuItem(
+              itemBuilder: (_) => [
+                const PopupMenuItem(
+                    value: 'copy', child: Text('Copy content')),
+                if (todo.clipId != null && todo.clipId!.isNotEmpty)
+                  const PopupMenuItem(
+                      value: 'source', child: Text('Open source clip')),
+                const PopupMenuItem(value: 'edit', child: Text('Edit')),
+                const PopupMenuItem(
+                    value: 'due', child: Text('Set due date…')),
+                const PopupMenuItem(
+                    value: 'clear_due', child: Text('Clear due date')),
+                const PopupMenuItem(
                   value: 'delete',
                   child: Text('Delete', style: TextStyle(color: Colors.red)),
                 ),
@@ -475,6 +484,9 @@ class _TodoRow extends StatelessWidget {
       case 'copy':
         _copyContent(context);
         break;
+      case 'source':
+        await _openSourceClip(context);
+        break;
       case 'edit':
         showDialog(
           context: context,
@@ -499,6 +511,39 @@ class _TodoRow extends StatelessWidget {
         await provider.deleteTodo(todo.id);
         break;
     }
+  }
+
+  /// Opens the clipboard record this task was made from. The clip may have been
+  /// pruned by history_limit / retention_days since — that is exactly why the
+  /// task keeps its own content snapshot — so a missing clip is reported, not
+  /// treated as an error.
+  Future<void> _openSourceClip(BuildContext context) async {
+    final clipId = todo.clipId;
+    if (clipId == null || clipId.isEmpty) return;
+    final clipboard = context.read<ClipboardProvider?>();
+    if (clipboard == null) return;
+    ClipboardItem? item;
+    for (final candidate in clipboard.items) {
+      if (candidate.id == clipId) {
+        item = candidate;
+        break;
+      }
+    }
+    if (item == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Source clip is no longer in history '
+              '(pruned by history limit or retention)'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+    if (!context.mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => ItemDetailScreen(item: item!)),
+    );
   }
 }
 

@@ -2,8 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:clipboard_manager/models/todo_item.dart';
+import 'package:clipboard_manager/models/clipboard_item.dart';
+import 'package:clipboard_manager/models/tag.dart';
+import 'package:clipboard_manager/providers/clipboard_provider.dart';
 import 'package:clipboard_manager/providers/todo_provider.dart';
+import 'package:clipboard_manager/screens/item_detail_screen.dart';
 import 'package:clipboard_manager/screens/todos_screen.dart';
+import 'package:clipboard_manager/services/clipboard_service.dart';
 import 'package:clipboard_manager/services/pocketbase_service.dart';
 
 class _FakePb extends PocketBaseService {
@@ -16,6 +21,29 @@ class _FakePb extends PocketBaseService {
 
   @override
   Future<List<TodoItem>> getTodos() async => List<TodoItem>.from(stored);
+
+  @override
+  Future<List<Tag>> getTags() async => [];
+
+  @override
+  Future<dynamic> getAppSetting(String key) async => null;
+
+  @override
+  Future<Map<String, dynamic>> getAppSettings() async => {
+        'history_limit': 500,
+        'retention_days': 0,
+        'ai_enabled': false,
+      };
+
+  @override
+  Future<List<ClipboardItem>> getClipboardItems({
+    int page = 1,
+    int perPage = 200,
+    String? filter,
+    String? sort,
+    String? search,
+  }) async =>
+      [];
 
   @override
   Future<TodoItem> updateTodo(String id, Map<String, dynamic> data) async {
@@ -81,12 +109,14 @@ TodoItem _task(
   DateTime? dueAt,
   double sortOrder = 0,
   String content = '',
+  String? clipId,
 }) {
   final now = DateTime.now();
   return TodoItem(
     id: id,
     title: title,
     content: content,
+    clipId: clipId,
     status: status,
     dueAt: dueAt,
     sortOrder: sortOrder,
@@ -103,9 +133,22 @@ Widget _wrapWith(_FakePb pb) {
   return MultiProvider(
     providers: [
       ChangeNotifierProvider<TodoProvider>(create: (_) => TodoProvider(pb)),
+      ChangeNotifierProvider<ClipboardProvider>(
+        create: (_) => ClipboardProvider(pb, _FakeClipboard(pb)),
+      ),
     ],
     child: const MaterialApp(home: TodosScreen()),
   );
+}
+
+class _FakeClipboard extends ClipboardService {
+  _FakeClipboard(super.pb);
+
+  @override
+  void startMonitoring({Duration interval = const Duration(seconds: 1)}) {}
+
+  @override
+  Future<void> copyToClipboard(String content) async {}
 }
 
 void main() {
@@ -253,5 +296,68 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(pb.stored.single.title, 'New title');
+  });
+
+  testWidgets('Open source clip is only offered when the task has a clipId',
+      (tester) async {
+    final pb = _FakePb([_task('a', 'From a clip', clipId: 'clip_1')]);
+    await tester.pumpWidget(_wrapWith(pb));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(PopupMenuButton<String>).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Open source clip'), findsOneWidget);
+  });
+
+  testWidgets('Open source clip reports a pruned clip instead of failing',
+      (tester) async {
+    final pb = _FakePb([_task('a', 'Old task', clipId: 'clip_gone')]);
+    await tester.pumpWidget(_wrapWith(pb));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(PopupMenuButton<String>).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open source clip'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(
+      find.text('Source clip is no longer in history '
+          '(pruned by history limit or retention)'),
+      findsOneWidget,
+    );
+    expect(find.byType(ItemDetailScreen), findsNothing);
+  });
+
+  testWidgets('Open source clip opens the clip detail when the clip exists',
+      (tester) async {
+    final pb = _FakePb([_task('a', 'From a clip', clipId: 'clip_1')]);
+    final clipboard = ClipboardProvider(pb, _FakeClipboard(pb));
+    final item = ClipboardItem(
+      id: 'clip_1',
+      text: 'the original clip text',
+      createdAt: DateTime.now(),
+      updatedAt: DateTime.now(),
+    );
+    clipboard.setItemsForTest([item]);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<TodoProvider>(create: (_) => TodoProvider(pb)),
+          ChangeNotifierProvider<ClipboardProvider>.value(value: clipboard),
+        ],
+        child: const MaterialApp(home: TodosScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(PopupMenuButton<String>).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open source clip'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ItemDetailScreen), findsOneWidget);
+    expect(find.text('the original clip text'), findsWidgets);
   });
 }
