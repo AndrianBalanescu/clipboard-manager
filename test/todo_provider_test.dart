@@ -70,13 +70,18 @@ class _FakePb extends PocketBaseService {
     final current = stored[index];
     final doneAtRaw = data['done_at'];
     final doneAt = doneAtRaw is String ? _parseDate(doneAtRaw) : current.doneAt;
+    // Mirror the service: clearing a date sends an empty string, which must
+    // land as null rather than keep the old value.
+    final dueAt = data.containsKey('due_at')
+        ? _parseDate(data['due_at'])
+        : current.dueAt;
     final updated = current.copyWith(
       title: data['title'] as String? ?? current.title,
       content: data['content'] as String? ?? current.content,
       status: data['status'] == null
           ? current.status
           : TodoStatus.fromWire(data['status']),
-      dueAt: _parseDate(data['due_at']) ?? current.dueAt,
+      dueAt: dueAt,
       priority: (data['priority'] as num?)?.toInt() ?? current.priority,
       sortOrder: (data['sort_order'] as num?)?.toDouble() ?? current.sortOrder,
       doneAt: doneAt,
@@ -217,5 +222,19 @@ void main() {
     await provider.setStatus(a, TodoStatus.done);
 
     expect(provider.openCount, 1);
+  });
+
+  test('clearing a due date persists an empty value and drops it locally',
+      () async {
+    final todo = (await provider.addTodo(
+      title: 'dated',
+      dueAt: DateTime.utc(2026, 5, 1),
+    ))!;
+    expect(provider.todos.single.dueAt, isNotNull);
+
+    await provider.updateTodo(todo.copyWith(dueAt: null));
+
+    expect(provider.todos.single.dueAt, isNull);
+    expect(pb.updateBodies.last['due_at'], '');
   });
 }
