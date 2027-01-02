@@ -1658,18 +1658,6 @@ class _QuickActionsButton extends StatelessWidget {
         ),
       ),
       itemBuilder: (ctx) => [
-        const PopupMenuItem(
-          value: 'add_todo',
-          height: 32,
-          child: Row(
-            children: [
-              Icon(Icons.checklist_rtl, size: 14),
-              SizedBox(width: 8),
-              Text('Add to TODO', style: TextStyle(fontSize: 12)),
-            ],
-          ),
-        ),
-        const PopupMenuDivider(height: 8),
         if (isUrl)
           const PopupMenuItem(
             value: 'strip_tracking',
@@ -1722,9 +1710,6 @@ class _QuickActionsButton extends StatelessWidget {
         final service = QuickActionService.instance;
         QuickActionResult result;
         switch (action) {
-          case 'add_todo':
-            _addToTodo(context);
-            return;
           case 'strip_tracking':
             result = service.stripUrlTracking(text);
             break;
@@ -1751,35 +1736,6 @@ class _QuickActionsButton extends StatelessWidget {
           ),
         );
       },
-    );
-  }
-
-  /// Saves this clip as a task. Uses the todo provider when the caller is
-  /// mounted under it; older widget trees (and some screens) do not provide
-  /// one, so a missing provider is reported instead of crashing the card.
-  void _addToTodo(BuildContext context) {
-    final todos = context.read<TodoProvider?>();
-    if (todos == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('TODO list unavailable in this window'),
-          duration: Duration(seconds: 2),
-        ),
-      );
-      return;
-    }
-    final text = item.displayContent;
-    final title = TodoItem.titleFromContent(text);
-    todos.addTodo(
-      title: title,
-      content: text,
-      clipId: item.id,
-    );
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Added to TODO: $title'),
-        duration: const Duration(seconds: 2),
-      ),
     );
   }
 }

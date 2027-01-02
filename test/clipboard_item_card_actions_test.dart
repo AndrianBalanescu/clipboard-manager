@@ -245,13 +245,6 @@ void main() {
     );
   }
 
-  Future<void> openQuickActions(WidgetTester tester) async {
-    await tester.tap(find.byTooltip('Quick Actions'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.pumpAndSettle();
-  }
-
   testWidgets('card tag menu assigns an existing tag', (tester) async {
     final pb = _FakePb()..tags = [_tag('tag_skills', 'Skills')];
     final item = _item();
@@ -410,44 +403,6 @@ void main() {
     expect(find.byIcon(Icons.auto_fix_high_rounded), findsOneWidget);
   });
 
-  testWidgets('quick actions Add to TODO snapshots the clip content',
-      (tester) async {
-    final pb = _FakePb();
-    final item = _item(text: 'first line\nsecond line');
-    final provider = await providerFor(pb, item);
-
-    await tester.pumpWidget(wrapWithTodos(pb, provider, item));
-    await tester.pumpAndSettle();
-
-    await openQuickActions(tester);
-    await tester.tap(find.text('Add to TODO'));
-    await tester.pumpAndSettle();
-
-    expect(pb.todoCreates, hasLength(1));
-    expect(pb.todoCreates.single['title'], 'first line');
-    expect(pb.todoCreates.single['content'], 'first line\nsecond line');
-    expect(pb.todoCreates.single['clip_id'], 'item_1');
-  });
-
-  testWidgets('Add to TODO reports a missing provider instead of crashing',
-      (tester) async {
-    final pb = _FakePb();
-    final item = _item(text: 'plain text');
-    final provider = await providerFor(pb, item);
-
-    // wrap() omits the TodoProvider on purpose (older widget trees).
-    await tester.pumpWidget(wrap(pb, provider, item));
-    await tester.pumpAndSettle();
-
-    await openQuickActions(tester);
-    await tester.tap(find.text('Add to TODO'));
-    await tester.pumpAndSettle();
-
-    expect(tester.takeException(), isNull);
-    expect(find.text('TODO list unavailable in this window'), findsOneWidget);
-    expect(pb.todoCreates, isEmpty);
-  });
-
   testWidgets('tag menu Add to TODO files the clip without opening it',
       (tester) async {
     final pb = _FakePb();
@@ -511,6 +466,25 @@ void main() {
 
     expect(pb.snippetCreates, hasLength(1));
     expect(pb.snippetCreates.single['content'], 'reusable signature text');
+  });
+
+  testWidgets('tag menu Add to TODO reports a missing provider, not a crash',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item(text: 'plain text');
+    final provider = await providerFor(pb, item);
+
+    // wrap() omits the TodoProvider on purpose (older widget trees).
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await _openTagMenu(tester);
+    await tester.tap(find.text('Add to TODO'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('TODO list unavailable in this window'), findsOneWidget);
+    expect(pb.todoCreates, isEmpty);
   });
 
   testWidgets('tag menu Save as Snippet refuses an image-only clip',
