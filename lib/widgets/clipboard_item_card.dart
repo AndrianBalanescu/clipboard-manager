@@ -632,10 +632,19 @@ class _BottomToolbar extends StatelessWidget {
                 },
               ),
 
-              // Timestamp. Flexible so a narrow card (single column side dock)
-              // ellipsizes the date instead of overflowing the toolbar row.
+              // Timestamp + flexible gap.
+              //
+              // This is one Expanded, not Flexible + Spacer: both take flex 1,
+              // so the free space was split in half — the date only used what
+              // its text needed and the rest of its share became a dead gap,
+              // leaving the action buttons floating in the middle of the
+              // footer instead of pinned to the right edge. Expanded eats all
+              // of the free space (the text stays left-aligned and ellipsizes
+              // on a narrow card, its own overflow protection), so the buttons
+              // end up flush right. Ultra-narrow cards drop the date and use a
+              // plain Spacer for the same effect.
               if (!isUltraNarrow)
-                Flexible(
+                Expanded(
                   child: Padding(
                     padding:
                         EdgeInsets.symmetric(horizontal: isGridView ? 4 : 6),
@@ -652,9 +661,9 @@ class _BottomToolbar extends StatelessWidget {
                       ),
                     ),
                   ),
-                ),
-
-              const Spacer(),
+                )
+              else
+                const Spacer(),
 
               // Tag button
               _TagDropdownButton(item: item, isGridView: isGridView),

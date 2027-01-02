@@ -371,6 +371,55 @@ void main() {
     }
   });
 
+  testWidgets('footer action buttons are pinned to the right edge',
+      (tester) async {
+    final pb = _FakePb();
+    // Plain prose: no Dev Tools, so this is the exact layout from the bug
+    // report where the buttons floated in the middle of the footer.
+    final item = _item(text: 'plain prose with no transform at all');
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<SettingsProvider>(
+            create: (_) => SettingsProvider(pb),
+          ),
+          ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              // Wide card: the bug only showed when there was free space to
+              // split between the date's Flexible and the Spacer.
+              width: 600,
+              height: 260,
+              child: ClipboardItemCard(
+                item: item,
+                isGridView: true,
+                onCopy: () {},
+                onDetail: () {},
+                onEdit: () {},
+                onDelete: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final cardRight = tester.getRect(find.byType(ClipboardItemCard)).right;
+    final deleteRight = tester.getRect(find.byIcon(Icons.delete_outline)).right;
+    final tagLeft = tester.getRect(find.byIcon(Icons.label_outline)).left;
+
+    // Delete sits inside the card's right padding (6px) — not a third of the
+    // way in, which is what Flexible + Spacer produced.
+    expect(cardRight - deleteRight, lessThan(14));
+    // And the group starts in the right-hand portion of the card.
+    expect(tagLeft, greaterThan(cardRight * 0.5));
+  });
+
   testWidgets('Dev Tools button is hidden when no transform applies',
       (tester) async {
     final pb = _FakePb();
