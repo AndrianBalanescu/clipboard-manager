@@ -21,10 +21,20 @@ class _FakePb extends PocketBaseService {
   Future<TodoItem> updateTodo(String id, Map<String, dynamic> data) async {
     final index = stored.indexWhere((t) => t.id == id);
     final current = stored[index];
+    // Apply every field the real service accepts, otherwise a screen test
+    // passes while the edit is silently dropped.
+    DateTime? date(Object? raw) {
+      if (raw is! String || raw.trim().isEmpty) return null;
+      return DateTime.tryParse(raw)?.toLocal();
+    }
     final updated = current.copyWith(
+      title: data['title'] as String? ?? current.title,
+      content: data['content'] as String? ?? current.content,
       status: data['status'] == null
           ? current.status
           : TodoStatus.fromWire(data['status']),
+      dueAt: data.containsKey('due_at') ? date(data['due_at']) : current.dueAt,
+      priority: (data['priority'] as num?)?.toInt() ?? current.priority,
       sortOrder: (data['sort_order'] as num?)?.toDouble() ?? current.sortOrder,
     );
     stored[index] = updated;
@@ -51,7 +61,11 @@ class _FakePb extends PocketBaseService {
       id: 'new_${stored.length}',
       title: title,
       content: content,
+      status: status,
+      dueAt: dueAt,
+      priority: priority,
       sortOrder: sortOrder ?? 0,
+      clipId: clipId,
       createdAt: now,
       updatedAt: now,
     );
@@ -183,5 +197,61 @@ void main() {
 
     expect(find.text('No tasks yet'), findsOneWidget);
     expect(find.text('Add Task'), findsOneWidget);
+  });
+
+  testWidgets('the add dialog creates a task with the chosen priority',
+      (tester) async {
+    final pb = _FakePb([]);
+    await tester.pumpWidget(_wrapWith(pb));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Add Task'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextFormField).first, 'Write the docs');
+    await tester.enterText(find.byType(TextFormField).at(1), 'details here');
+    await tester.tap(find.text('Urgent'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+    await tester.pumpAndSettle();
+
+    expect(pb.stored, hasLength(1));
+    expect(pb.stored.single.title, 'Write the docs');
+    expect(pb.stored.single.content, 'details here');
+    expect(pb.stored.single.priority, 2);
+    // Urgent priority renders the red priority-high icon on the row.
+    expect(find.byIcon(Icons.priority_high_rounded), findsOneWidget);
+  });
+
+  testWidgets('the add dialog refuses an empty title', (tester) async {
+    final pb = _FakePb([]);
+    await tester.pumpWidget(_wrapWith(pb));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Add Task'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+    await tester.pumpAndSettle();
+
+    // Validation blocks creation and the dialog stays open.
+    expect(pb.stored, isEmpty);
+    expect(find.text('Required'), findsOneWidget);
+  });
+
+  testWidgets('editing a task updates its title', (tester) async {
+    final pb = _FakePb([_task('a', 'Old title', sortOrder: 0)]);
+    await tester.pumpWidget(_wrapWith(pb));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(PopupMenuButton<String>).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextFormField).first, 'New title');
+    await tester.tap(find.widgetWithText(FilledButton, 'Update'));
+    await tester.pumpAndSettle();
+
+    expect(pb.stored.single.title, 'New title');
   });
 }
