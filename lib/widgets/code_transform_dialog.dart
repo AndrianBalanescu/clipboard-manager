@@ -44,13 +44,14 @@ class _CodeTransformDialogState extends State<CodeTransformDialog> {
 
   void _analyzeAndSelectDefault() {
     final text = _currentContent.trim();
-    if (text.startsWith('{') || text.startsWith('[')) {
+    final transforms = CodeTransformService.instance;
+    if (transforms.isJsonLike(text)) {
       _transform('ts');
-    } else if (text.startsWith('curl ') || text.startsWith('curl\n')) {
+    } else if (transforms.isCurlLike(text)) {
       _transform('fetch');
-    } else if (text.startsWith('eyJ') && text.contains('.')) {
+    } else if (transforms.isJwtLike(text)) {
       _transform('jwt');
-    } else if (CodeTransformService.instance.formatEpochTimestamp(text) != null) {
+    } else if (transforms.isTimestampLike(text)) {
       _transform('timestamp');
     } else if (SecretRedactionService.instance.containsSensitiveSecrets(text)) {
       _transform('redact');
@@ -118,9 +119,16 @@ class _CodeTransformDialogState extends State<CodeTransformDialog> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isJson = _currentContent.trim().startsWith('{') || _currentContent.trim().startsWith('[');
-    final isCurl = _currentContent.trim().startsWith('curl');
+    final transforms = CodeTransformService.instance;
+    // Only offer tabs that actually apply to this content. Showing "JWT Decode"
+    // on plain prose produced a guaranteed "Invalid or malformed JWT token",
+    // which is what made the dialog look broken on every clip.
+    final isJson = transforms.isJsonLike(_currentContent);
+    final isCurl = transforms.isCurlLike(_currentContent);
+    final isJwt = transforms.isJwtLike(_currentContent);
+    final isTimestamp = transforms.isTimestampLike(_currentContent);
     final hasSecrets = SecretRedactionService.instance.containsSensitiveSecrets(_currentContent);
+    final showOriginal = !isJson && !isCurl && !isJwt && !isTimestamp && !hasSecrets;
 
     return Dialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -160,7 +168,8 @@ class _CodeTransformDialogState extends State<CodeTransformDialog> {
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  _buildTabChip('Original', 'original', Icons.text_snippet_outlined),
+                  if (showOriginal)
+                    _buildTabChip('Original', 'original', Icons.text_snippet_outlined),
                   if (isJson) ...[
                     const SizedBox(width: 6),
                     _buildTabChip('TypeScript', 'ts', Icons.data_object),
@@ -175,10 +184,14 @@ class _CodeTransformDialogState extends State<CodeTransformDialog> {
                     const SizedBox(width: 6),
                     _buildTabChip('Python Requests', 'python', Icons.terminal),
                   ],
-                  const SizedBox(width: 6),
-                  _buildTabChip('JWT Decode', 'jwt', Icons.token_outlined),
-                  const SizedBox(width: 6),
-                  _buildTabChip('Timestamp', 'timestamp', Icons.schedule_rounded),
+                  if (isJwt) ...[
+                    const SizedBox(width: 6),
+                    _buildTabChip('JWT Decode', 'jwt', Icons.token_outlined),
+                  ],
+                  if (isTimestamp) ...[
+                    const SizedBox(width: 6),
+                    _buildTabChip('Timestamp', 'timestamp', Icons.schedule_rounded),
+                  ],
                   if (hasSecrets) ...[
                     const SizedBox(width: 6),
                     _buildTabChip('Mask Secrets', 'redact', Icons.shield_outlined, isHighlight: true),

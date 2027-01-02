@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../models/clipboard_item.dart';
+import '../models/todo_item.dart';
 import '../providers/clipboard_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/view_provider.dart';
@@ -11,7 +12,10 @@ import '../utils/theme.dart';
 import 'tag_creation_dialog.dart';
 import 'smart_content_preview.dart';
 import 'code_transform_dialog.dart';
+import '../providers/todo_provider.dart';
+import '../services/code_transform_service.dart';
 import '../services/quick_action_service.dart';
+import '../services/secret_redaction_service.dart';
 
 // PocketBase file URL builder
 const String _pocketBaseUrl = 'http://127.0.0.1:8099';
@@ -558,6 +562,16 @@ class _BottomToolbar extends StatelessWidget {
     required this.isGridView,
   });
 
+  /// Whether the Dev Tools dialog has anything real to do with this clip:
+  /// JSON, cURL, a decodable JWT, an epoch timestamp, or a detectable secret.
+  /// Plain prose returns false so the button stays out of the way.
+  bool get _hasDevTransform {
+    final text = item.text;
+    if (text == null || text.isEmpty) return false;
+    return CodeTransformService.instance.hasApplicableTransform(text) ||
+        SecretRedactionService.instance.containsSensitiveSecrets(text);
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -651,7 +665,11 @@ class _BottomToolbar extends StatelessWidget {
               ],
 
               // Developer Super-Transform (JSON, cURL, JWT, Secrets)
-              if (!isUltraNarrow && item.text != null && item.text!.isNotEmpty) ...[
+              //
+              // Only offered when a transform actually applies. Showing it on
+              // plain prose opened a dialog whose only content was "Invalid or
+              // malformed JWT token" — noise on the majority of cards.
+              if (!isUltraNarrow && _hasDevTransform) ...[
                 gap,
                 _ToolbarButton(
                   icon: Icons.auto_fix_high_rounded,
@@ -1539,6 +1557,18 @@ class _QuickActionsButton extends StatelessWidget {
         ),
       ),
       itemBuilder: (ctx) => [
+        const PopupMenuItem(
+          value: 'add_todo',
+          height: 32,
+          child: Row(
+            children: [
+              Icon(Icons.checklist_rtl, size: 14),
+              SizedBox(width: 8),
+              Text('Add to TODO', style: TextStyle(fontSize: 12)),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(height: 8),
         if (isUrl)
           const PopupMenuItem(
             value: 'strip_tracking',
@@ -1591,6 +1621,9 @@ class _QuickActionsButton extends StatelessWidget {
         final service = QuickActionService.instance;
         QuickActionResult result;
         switch (action) {
+          case 'add_todo':
+            _addToTodo(context);
+            return;
           case 'strip_tracking':
             result = service.stripUrlTracking(text);
             break;
@@ -1617,6 +1650,35 @@ class _QuickActionsButton extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+
+  /// Saves this clip as a task. Uses the todo provider when the caller is
+  /// mounted under it; older widget trees (and some screens) do not provide
+  /// one, so a missing provider is reported instead of crashing the card.
+  void _addToTodo(BuildContext context) {
+    final todos = context.read<TodoProvider?>();
+    if (todos == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('TODO list unavailable in this window'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final text = item.displayContent;
+    final title = TodoItem.titleFromContent(text);
+    todos.addTodo(
+      title: title,
+      content: text,
+      clipId: item.id,
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Added to TODO: $title'),
+        duration: const Duration(seconds: 2),
+      ),
     );
   }
 }

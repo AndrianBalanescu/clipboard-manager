@@ -3,7 +3,9 @@ import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/clipboard_provider.dart';
 import '../providers/snippet_provider.dart';
+import '../providers/todo_provider.dart';
 import '../models/clipboard_item.dart';
+import '../models/todo_item.dart';
 import '../widgets/ai_results_section.dart';
 import '../widgets/copied_at_timeline.dart';
 import '../widgets/json_viewer.dart';
@@ -38,6 +40,10 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
       _currentItem.file == null ||
       _currentItem.file!.isEmpty ||
       _currentItem.displayContent.trim().isNotEmpty;
+
+  /// Tasks need something to store: a text clip, or an image clip with OCR
+  /// text. Otherwise the task would be an untitled empty row.
+  bool get _canAddToTodo => _currentItem.displayContent.trim().isNotEmpty;
 
   @override
   void initState() {
@@ -86,6 +92,13 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
                     'the Snippets library (this does not tag the clip)'
                 : 'Snippets store text only. Images stay in clipboard history.',
             onPressed: _canSaveAsSnippet ? () => _saveAsSnippet(context) : null,
+          ),
+          IconButton(
+            icon: const Icon(Icons.checklist_rtl, size: 18),
+            tooltip: _canAddToTodo
+                ? 'Add to TODO: keeps a copy of this text as a task'
+                : 'Nothing to add: images stay in clipboard history',
+            onPressed: _canAddToTodo ? () => _addToTodo(context) : null,
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline, size: 18),
@@ -282,6 +295,25 @@ class _ItemDetailScreenState extends State<ItemDetailScreen> {
       const SnackBar(
         content: Text('Saved as snippet'),
         duration: Duration(seconds: 1),
+      ),
+    );
+  }
+
+  void _addToTodo(BuildContext context) {
+    final todos = context.read<TodoProvider?>();
+    if (todos == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('TODO list unavailable in this window')),
+      );
+      return;
+    }
+    final content = _currentItem.displayContent;
+    final title = TodoItem.titleFromContent(content);
+    todos.addTodo(title: title, content: content, clipId: _currentItem.id);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Added to TODO: $title'),
+        duration: const Duration(seconds: 2),
       ),
     );
   }

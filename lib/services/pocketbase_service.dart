@@ -11,6 +11,7 @@ import 'diagnostics_service.dart';
 import '../models/tag.dart';
 import '../models/custom_prompt.dart';
 import '../models/snippet.dart';
+import '../models/todo_item.dart';
 import '../utils/ai_constants.dart';
 import '../utils/recent_content_ring.dart';
 
@@ -1436,6 +1437,79 @@ class PocketBaseService {
   Future<void> deleteSnippet(String id) async {
     if (!_initialized) await initialize();
     await _pb.collection('snippets').delete(id);
+  }
+
+  // ── Todos ──
+
+  /// Whether [error] is PocketBase rejecting a `clip_id` relation because the
+  /// referenced clipboard record no longer exists.
+  ///
+  /// Split out so the retry branch can be exercised without a live server; the
+  /// shape is `{"data":{"clip_id":{"code":"validation_missing_rel_records"}}}`
+  /// with HTTP 400.
+  static bool isDanglingClipRelationError(Object? error, String? clipId) {
+    if (clipId == null || clipId.isEmpty) return false;
+    if (error is! ClientException) return false;
+    final data = error.response['data'];
+    return data is Map && data.containsKey('clip_id');
+  }
+
+  /// Loads tasks ordered for the todo view: open work first by manual order,
+  /// then due date. Done tasks are returned too — the caller groups them.
+  Future<List<TodoItem>> getTodos() async {
+    if (!_initialized) await initialize();
+    final result = await _pb.collection('todos').getList(
+          perPage: 500,
+          sort: 'sort_order,created_at',
+        );
+    return result.items.map((r) => TodoItem.fromRecord(r)).toList();
+  }
+
+  Future<TodoItem> createTodo({
+    required String title,
+    String content = '',
+    TodoStatus status = TodoStatus.open,
+    DateTime? dueAt,
+    int priority = 0,
+    double? sortOrder,
+    String? clipId,
+  }) async {
+    if (!_initialized) await initialize();
+    final body = <String, dynamic>{
+      'title': title,
+      'content': content,
+      'status': status.name,
+      'priority': priority,
+      'sort_order': sortOrder ?? DateTime.now().millisecondsSinceEpoch / 1000,
+      if (dueAt != null) 'due_at': dueAt.toUtc().toIso8601String(),
+      if (clipId != null && clipId.isNotEmpty) 'clip_id': clipId,
+    };
+    RecordModel record;
+    try {
+      record = await _pb.collection('todos').create(body: body);
+    } catch (e) {
+      // The source clip can be pruned between the card rendering and the
+      // click (history_limit runs every minute). PocketBase then rejects the
+      // relation with validation_missing_rel_records and the whole task would
+      // be lost — drop the back-pointer and keep the task, which is the part
+      // the user actually asked for.
+      final isDanglingClip = isDanglingClipRelationError(e, clipId);
+      if (!isDanglingClip) rethrow;
+      body.remove('clip_id');
+      record = await _pb.collection('todos').create(body: body);
+    }
+    return TodoItem.fromRecord(record);
+  }
+
+  Future<TodoItem> updateTodo(String id, Map<String, dynamic> data) async {
+    if (!_initialized) await initialize();
+    final record = await _pb.collection('todos').update(id, body: data);
+    return TodoItem.fromRecord(record);
+  }
+
+  Future<void> deleteTodo(String id) async {
+    if (!_initialized) await initialize();
+    await _pb.collection('todos').delete(id);
   }
 
   /// Updates a single JSON field on a clipboard record without overwriting

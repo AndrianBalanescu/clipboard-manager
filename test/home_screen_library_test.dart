@@ -7,9 +7,11 @@ import 'package:clipboard_manager/providers/view_provider.dart';
 import 'package:clipboard_manager/screens/home_screen.dart';
 import 'package:clipboard_manager/screens/snippets_screen.dart';
 import 'package:clipboard_manager/screens/tags_screen.dart';
+import 'package:clipboard_manager/screens/todos_screen.dart';
 import 'package:clipboard_manager/services/clipboard_service.dart';
 import 'package:clipboard_manager/services/pocketbase_service.dart';
 import 'package:clipboard_manager/providers/snippet_provider.dart';
+import 'package:clipboard_manager/providers/todo_provider.dart';
 import 'package:clipboard_manager/widgets/clipboard_filter_panel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -112,6 +114,9 @@ void main() {
           ChangeNotifierProvider<SnippetProvider>(
             create: (_) => SnippetProvider(pb),
           ),
+          ChangeNotifierProvider<TodoProvider>(
+            create: (_) => TodoProvider(pb),
+          ),
         ],
         child: const MaterialApp(home: HomeScreen()),
       ),
@@ -147,6 +152,17 @@ void main() {
     expect(find.byType(SnippetsScreen), findsOneWidget);
   });
 
+  testWidgets('Library menu opens the Todos screen', (tester) async {
+    await pumpPanel(tester);
+
+    await tester.tap(find.byIcon(Icons.library_books_outlined));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Todos').last);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(TodosScreen), findsOneWidget);
+  });
+
   testWidgets('footer survives the narrow vertical side dock without overflow',
       (tester) async {
     SharedPreferences.setMockInitialValues({dockOrientationPrefsKey: 'right'});
@@ -178,6 +194,9 @@ void main() {
           ChangeNotifierProvider<ViewProvider>.value(value: vp),
           ChangeNotifierProvider<SnippetProvider>(
             create: (_) => SnippetProvider(pb),
+          ),
+          ChangeNotifierProvider<TodoProvider>(
+            create: (_) => TodoProvider(pb),
           ),
         ],
         child: const MaterialApp(home: HomeScreen()),

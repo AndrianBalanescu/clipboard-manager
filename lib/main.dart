@@ -11,6 +11,7 @@ import 'models/dock_layout.dart';
 import 'providers/custom_prompt_provider.dart';
 import 'providers/settings_provider.dart';
 import 'providers/snippet_provider.dart';
+import 'providers/todo_provider.dart';
 import 'services/pocketbase_service.dart';
 import 'services/pocketbase_manager.dart';
 import 'services/diagnostics_service.dart';
@@ -557,6 +558,9 @@ void main(List<String> args) async {
         ),
         ChangeNotifierProvider(
           create: (_) => SnippetProvider(pocketBaseService),
+        ),
+        ChangeNotifierProvider(
+          create: (_) => TodoProvider(pocketBaseService),
         ),
       ],
       child: MyApp(

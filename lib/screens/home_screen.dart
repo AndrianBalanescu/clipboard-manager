@@ -17,6 +17,7 @@ import 'settings_window.dart';
 import 'snippets_screen.dart';
 import 'statistics_screen.dart';
 import 'tags_screen.dart';
+import 'todos_screen.dart';
 import 'history_cleanup_wizard.dart';
 import 'smart_command_bar.dart';
 
@@ -968,7 +969,7 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
 
   Widget _buildLibraryMenu(BuildContext context, bool isDark) {
     return PopupMenuButton<String>(
-      tooltip: "Library: tags, snippets and statistics",
+      tooltip: "Library: tags, snippets, todos and statistics",
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 160),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
@@ -989,6 +990,15 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             Icon(Icons.bookmark_outline, size: 15),
             SizedBox(width: 8),
             Text("Snippets", style: TextStyle(fontSize: 12.5)),
+          ]),
+        ),
+        PopupMenuItem<String>(
+          value: "todos",
+          height: 36,
+          child: Row(children: [
+            Icon(Icons.checklist_rtl, size: 15),
+            SizedBox(width: 8),
+            Text("Todos", style: TextStyle(fontSize: 12.5)),
           ]),
         ),
         PopupMenuItem<String>(
@@ -1045,6 +1055,9 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             break;
           case "snippets":
             _pushScreen(context, const SnippetsScreen());
+            break;
+          case "todos":
+            _pushScreen(context, const TodosScreen());
             break;
           case "statistics":
             _pushScreen(context, const StatisticsScreen());

@@ -93,11 +93,15 @@ Tag _tag(String id, String name) => Tag(
       userId: 'user',
     );
 
-ClipboardItem _item({List<String> tagIds = const [], String? groupId}) {
+ClipboardItem _item({
+  List<String> tagIds = const [],
+  String? groupId,
+  String text = 'clipboard text',
+}) {
   final now = DateTime.now();
   return ClipboardItem(
     id: 'item_1',
-    text: 'clipboard text',
+    text: text,
     tagIds: tagIds,
     groupId: groupId,
     createdAt: now,
@@ -249,7 +253,9 @@ void main() {
   testWidgets('card footer action buttons have uniform width and even spacing',
       (tester) async {
     final pb = _FakePb();
-    final item = _item();
+    // JSON content, because the Dev Tools button is only offered when a
+    // transform actually applies to the text (plain prose hides it).
+    final item = _item(text: '{"id": 1, "name": "x"}');
     final provider = await providerFor(pb, item);
 
     await tester.pumpWidget(wrap(pb, provider, item));
@@ -284,5 +290,37 @@ void main() {
         reason: 'Spacing between button $i and ${i + 1} must be uniform',
       );
     }
+  });
+
+  testWidgets('Dev Tools button is hidden when no transform applies',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item(text: 'just some plain prose about 51,200 lb');
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.auto_fix_high_rounded), findsNothing);
+    // The rest of the footer still renders.
+    expect(find.byIcon(Icons.bolt_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+  });
+
+  testWidgets('Dev Tools button appears for a JWT clip', (tester) async {
+    final pb = _FakePb();
+    // Header {"alg":"HS256","typ":"JWT"} / payload {"sub":"1234567890",
+    // "name":"John Doe","iat":1516239022} / dummy signature.
+    final item = _item(
+      text: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.'
+          'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.'
+          'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+    );
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrap(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.auto_fix_high_rounded), findsOneWidget);
   });
 }

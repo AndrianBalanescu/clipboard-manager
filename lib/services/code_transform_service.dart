@@ -280,6 +280,47 @@ class CodeTransformService {
     return null;
   }
 
+  // ────────────────────────── Applicability ──────────────────────────
+
+  /// Whether [text] is shaped like a JSON object or array.
+  ///
+  /// Deliberately cheap: only the first/last non-space characters are checked,
+  /// because this runs for every visible card while the grid rebuilds and the
+  /// dialog itself does the real parse.
+  bool isJsonLike(String text) {
+    final t = text.trim();
+    if (t.length < 2) return false;
+    return (t.startsWith('{') && t.endsWith('}')) ||
+        (t.startsWith('[') && t.endsWith(']'));
+  }
+
+  /// Whether [text] looks like a cURL command.
+  bool isCurlLike(String text) {
+    final t = text.trim();
+    return t.startsWith('curl ') || t.startsWith('curl\n');
+  }
+
+  /// Whether [text] is a decodable JWT (checks the payload, not just the
+  /// `eyJ.` prefix, so a sentence that happens to start that way is not
+  /// offered a JWT tab that only says "invalid").
+  bool isJwtLike(String text) => decodeJwt(text) != null;
+
+  /// Whether [text] is a recognizable Unix epoch timestamp.
+  bool isTimestampLike(String text) => formatEpochTimestamp(text) != null;
+
+  /// Whether at least one in-process transform applies to [text].
+  ///
+  /// Plain prose — the majority of clipboard content — returns false, which is
+  /// what hides the Dev Tools button on those cards. Secret masking is checked
+  /// separately by the caller (see [SecretRedactionService]).
+  bool hasApplicableTransform(String text) {
+    if (text.trim().isEmpty) return false;
+    return isJsonLike(text) ||
+        isCurlLike(text) ||
+        isJwtLike(text) ||
+        isTimestampLike(text);
+  }
+
   // ────────────────────────── Helpers ──────────────────────────
 
   Map<String, dynamic> _parseCurl(String curl) {
