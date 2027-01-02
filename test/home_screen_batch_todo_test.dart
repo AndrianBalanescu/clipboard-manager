@@ -164,4 +164,42 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets('batch bar with the TODO button does not overflow a narrow dock',
+      (tester) async {
+    final pb = _FakePb()..items = [_item('c1', 'first task')];
+    final cp = ClipboardProvider(pb, _FakeClipboard(pb));
+    // Force selection mode from the provider: the narrow dock has no Select
+    // pill, but the bar can still be on screen (dock resized while selecting).
+    cp.toggleSelectionMode();
+    cp.toggleItemSelection('c1');
+
+    tester.view.physicalSize = const Size(420, 1050);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<ClipboardProvider>.value(value: cp),
+          ChangeNotifierProvider<SettingsProvider>(
+            create: (_) => SettingsProvider(pb),
+          ),
+          ChangeNotifierProvider<ViewProvider>(create: (_) => ViewProvider()),
+          ChangeNotifierProvider<SnippetProvider>(
+            create: (_) => SnippetProvider(pb),
+          ),
+          ChangeNotifierProvider<TodoProvider>(
+            create: (_) => TodoProvider(pb),
+          ),
+        ],
+        child: const MaterialApp(home: HomeScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('TODO'), findsOneWidget);
+  });
 }

@@ -1250,71 +1250,89 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
               ),
             ),
           ),
-          child: Row(
-            children: [
-              GestureDetector(
-                onTap: () => provider.toggleSelectAll(),
-                child: Text(
-                  provider.allSelected ? 'Deselect All' : 'Select All',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: AppTheme.primaryColor,
-                    fontWeight: FontWeight.w600,
+          // The bar can be on screen in a narrow side dock (dock resized while
+          // a selection is active), where the four labelled actions plus the
+          // Select All text do not fit. Wide docks keep the original
+          // left-label / right-actions layout with a Spacer; narrow ones scroll
+          // so every action stays reachable instead of overflowing.
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final leading = [
+                GestureDetector(
+                  onTap: () => provider.toggleSelectAll(),
+                  child: Text(
+                    provider.allSelected ? 'Deselect All' : 'Select All',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.primaryColor,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 16),
-              Text(
-                provider.selectedCount == 0
-                    ? 'Tap cards to select items'
-                    : '${provider.selectedCount} selected',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontStyle: provider.selectedCount == 0
-                      ? FontStyle.italic
-                      : FontStyle.normal,
-                  color: AppTheme.textPrimary,
+                const SizedBox(width: 16),
+                Text(
+                  provider.selectedCount == 0
+                      ? 'Tap cards to select items'
+                      : '${provider.selectedCount} selected',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontStyle: provider.selectedCount == 0
+                        ? FontStyle.italic
+                        : FontStyle.normal,
+                    color: AppTheme.textPrimary,
+                  ),
                 ),
-              ),
-              const Spacer(),
-              _BatchActionButton(
-                icon: Icons.label_outline,
-                label: 'Tag',
-                color: AppTheme.primaryColor,
-                enabled: provider.selectedCount > 0,
-                onPressed: () => _showBatchTagDialog(context, provider),
-              ),
-              const SizedBox(width: 8),
-              _BatchActionButton(
-                icon: Icons.folder_outlined,
-                label: 'Group',
-                color: AppTheme.accentColor,
-                enabled: provider.selectedCount > 0,
-                onPressed: () => _showBatchGroupDialog(context, provider),
-              ),
-              const SizedBox(width: 8),
-              _BatchActionButton(
-                icon: Icons.checklist_rtl,
-                label: 'TODO',
-                color: AppTheme.emeraldColor,
-                enabled: provider.selectedCount > 0,
-                onPressed: () => _batchAddToTodo(context, provider),
-              ),
-              const SizedBox(width: 8),
-              _BatchActionButton(
-                icon: Icons.delete_outline,
-                label: 'Delete',
-                color: AppTheme.coralColor,
-                enabled: provider.selectedCount > 0,
-                onPressed: () => _confirmBatchDelete(context, provider),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                icon: const Icon(Icons.close, size: 16),
-                tooltip: 'Exit Selection',
-                onPressed: () => provider.toggleSelectionMode(),
-              ),
-            ],
+              ];
+              final actions = <Widget>[
+                _BatchActionButton(
+                  icon: Icons.label_outline,
+                  label: 'Tag',
+                  color: AppTheme.primaryColor,
+                  enabled: provider.selectedCount > 0,
+                  onPressed: () => _showBatchTagDialog(context, provider),
+                ),
+                const SizedBox(width: 8),
+                _BatchActionButton(
+                  icon: Icons.folder_outlined,
+                  label: 'Group',
+                  color: AppTheme.accentColor,
+                  enabled: provider.selectedCount > 0,
+                  onPressed: () => _showBatchGroupDialog(context, provider),
+                ),
+                const SizedBox(width: 8),
+                _BatchActionButton(
+                  icon: Icons.checklist_rtl,
+                  label: 'TODO',
+                  color: AppTheme.emeraldColor,
+                  enabled: provider.selectedCount > 0,
+                  onPressed: () => _batchAddToTodo(context, provider),
+                ),
+                const SizedBox(width: 8),
+                _BatchActionButton(
+                  icon: Icons.delete_outline,
+                  label: 'Delete',
+                  color: AppTheme.coralColor,
+                  enabled: provider.selectedCount > 0,
+                  onPressed: () => _confirmBatchDelete(context, provider),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 16),
+                  tooltip: 'Exit Selection',
+                  onPressed: () => provider.toggleSelectionMode(),
+                ),
+              ];
+
+              if (constraints.maxWidth < 700) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(children: [...leading, ...actions]),
+                );
+              }
+              return Row(
+                children: [...leading, const Spacer(), ...actions],
+              );
+            },
           ),
         );
       },
