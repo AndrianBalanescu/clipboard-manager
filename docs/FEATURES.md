@@ -51,6 +51,11 @@ Comprehensive, accurate inventory of all implemented and verified features in th
 
 All transforms run **< 2ms in-process** (pure Dart, no network, no native calls).
 
+The Dev Tools button (✨ on a card) is offered only when a transform actually
+applies to the clip: JSON, cURL, a decodable JWT, an epoch timestamp, or a
+detectable secret. Plain prose hides it, and the dialog lists only the tabs that
+apply to the current content.
+
 ---
 
 ## 4. Smart Triage & Context Awareness
@@ -112,6 +117,7 @@ All transforms run **< 2ms in-process** (pure Dart, no network, no native calls)
 | **Keyboard-First** | Global hotkey for show/hide, Escape to dismiss, ⌘, for preferences. |
 | **Statistics Dashboard** | Usage stats, top apps, content type breakdown. |
 | **Snippets Screen** | Reusable snippet templates with categories and keyboard shortcuts. |
+| **TODO List** | Dedicated `todos` collection fed from clips (card ⚡ menu, item detail bar, Library → Todos). Each task snapshots the clip content, so history prunes cannot delete it. Sections: Overdue / Today / Upcoming / No date / Done. Checkbox cycles open → doing → done; drag to reorder; optional due date and priority. |
 | **Paste Stack** | LIFO/FIFO sequential paste workflow. |
 | **Window Management** | `window_manager` package for native macOS menu bar window behavior. |
 | **OCR Section** | Rendered inline on image items when Vision OCR succeeds. |
@@ -124,3 +130,4 @@ All transforms run **< 2ms in-process** (pure Dart, no network, no native calls)
 |---|---|
 | **Full Test Suite** | Unit tests (models, services, transforms) + widget tests (cards, screens, providers). Run `flutter test` to verify. |
 | **Test Coverage Areas** | Clipboard item model, tag model, AI triage, code transform, secret redaction, history clustering, project context, quick actions, smart command bar, provider performance, home screen, snippet model, OCR section, metadata refresh, tag seeding race. |
+| **Test Coverage Areas (cont.)** | Todo model (section derivation, status cycle, copyWith), TodoProvider (create, status cycle with rollback, reorder, delete restore), Todos screen widget tests, dangling `clip_id` retry contract. |
