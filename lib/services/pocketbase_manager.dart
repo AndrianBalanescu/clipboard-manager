@@ -175,10 +175,8 @@ class PocketBaseManager {
       // Load binary from assets
       final ByteData data = await rootBundle.load(assetPath);
 
-      // Use Application Support directory on macOS (sandbox allows execution from here)
-      // Or temp directory on other platforms
       Directory extractDir;
-      if (Platform.isMacOS) {
+      if (Platform.isMacOS || Platform.isLinux) {
         final appSupportDir = await getApplicationSupportDirectory();
         extractDir = Directory(path.join(appSupportDir.path, 'pocketbase'));
       } else {
@@ -192,11 +190,35 @@ class PocketBaseManager {
 
       final binaryFile = File(path.join(extractDir.path, binaryName));
 
-      // Write binary data to file
-      await binaryFile.writeAsBytes(
+      // Write to a scratch name and rename into place. Writing the destination
+      // directly fails with "Text file busy" (errno 26) whenever an earlier
+      // copy of the binary is still running — observed on Linux, where the
+      // same /tmp path was shared by consecutive runs, so the app could not
+      // extract its server and started with no backend at all. rename() over a
+      // running executable is allowed on Unix (the old inode stays alive for
+      // the running process), so this also self-heals a stale extraction.
+      final staging = File('${binaryFile.path}.$pid.new');
+      await staging.writeAsBytes(
         data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
         flush: true,
       );
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', staging.path]);
+      }
+      try {
+        await staging.rename(binaryFile.path);
+      } catch (e) {
+        // Fall back to an in-place write when rename is not permitted.
+        print('⚠️ Atomic rename of PocketBase binary failed ($e); '
+            'writing in place');
+        await binaryFile.writeAsBytes(
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          flush: true,
+        );
+        try {
+          await staging.delete();
+        } catch (_) {}
+      }
 
       // Set executable permission on Unix-like systems
       if (!Platform.isWindows) {
