@@ -118,6 +118,7 @@ apply to the current content.
 | **Statistics Dashboard** | Usage stats, top apps, content type breakdown. |
 | **Snippets Screen** | Reusable snippet templates with categories and keyboard shortcuts. |
 | **TODO List** | Dedicated `todos` collection fed from clips (card ⚡ menu, item detail bar, Library → Todos). Each task snapshots the clip content, so history prunes cannot delete it. Sections: Overdue / Today / Upcoming / No date / Done. Checkbox cycles open → doing → done; drag to reorder; optional due date and priority. |
+| **Card quick actions** | The tag icon on a card opens tags **plus** Add to TODO and Save as Snippet, so a clip can be filed without opening it. The multi-select bar has a TODO button that converts every selected clip into a task (textless clips are skipped and reported). |
 | **Paste Stack** | LIFO/FIFO sequential paste workflow. |
 | **Window Management** | `window_manager` package for native macOS menu bar window behavior. |
 | **OCR Section** | Rendered inline on image items when Vision OCR succeeds. |

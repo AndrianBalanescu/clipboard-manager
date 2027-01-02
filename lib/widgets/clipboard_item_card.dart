@@ -802,8 +802,9 @@ class _TagDropdownButtonState extends State<_TagDropdownButton> {
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(minWidth: 150),
           tooltip: hasTags
-              ? 'Tags: ${itemTags.map((t) => t.name).join(', ')}'
-              : 'Add Tag',
+              ? 'Tags: ${itemTags.map((t) => t.name).join(', ')} · '
+                  'TODO / Snippet'
+              : 'Add Tag, TODO or Snippet',
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
           child: SizedBox(
             width: cellSize,
