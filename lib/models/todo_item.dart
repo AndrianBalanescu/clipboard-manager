@@ -134,6 +134,50 @@ class TodoItem {
     };
   }
 
+  /// Shape written into a JSON backup by `ExportImportService`. Distinct from
+  /// [toJson] (the PocketBase wire body): a backup carries timestamps and no
+  /// relation ids, because the clip a task came from may not be in the file.
+  Map<String, dynamic> toExportJson() {
+    return {
+      'title': title,
+      'content': content,
+      'status': status.name,
+      if (dueAt != null) 'due_at': dueAt!.toUtc().toIso8601String(),
+      'priority': priority,
+      'sort_order': sortOrder,
+      if (doneAt != null) 'done_at': doneAt!.toUtc().toIso8601String(),
+      'created_at': createdAt.toIso8601String(),
+      'updated_at': updatedAt.toIso8601String(),
+    };
+  }
+
+  /// Reads a task back from a backup entry. Returns null when the entry has no
+  /// usable title, so a corrupt row is skipped instead of creating an empty
+  /// task.
+  static TodoItem? fromExportJson(Map<String, dynamic> data) {
+    final title = (data['title'] as String? ?? '').trim();
+    if (title.isEmpty) return null;
+    DateTime? date(String key) {
+      final raw = data[key];
+      if (raw is! String || raw.trim().isEmpty) return null;
+      return DateTime.tryParse(raw)?.toLocal();
+    }
+
+    final now = DateTime.now();
+    return TodoItem(
+      id: '',
+      title: title,
+      content: data['content'] as String? ?? '',
+      status: TodoStatus.fromWire(data['status']),
+      dueAt: date('due_at'),
+      priority: (data['priority'] as num?)?.toInt() ?? 0,
+      sortOrder: (data['sort_order'] as num?)?.toDouble() ?? 0,
+      doneAt: date('done_at'),
+      createdAt: date('created_at') ?? now,
+      updatedAt: date('updated_at') ?? now,
+    );
+  }
+
   /// Builds the initial title for a task created from clipboard text: first
   /// non-empty line, trimmed to a readable length.
   static String titleFromContent(String content) {

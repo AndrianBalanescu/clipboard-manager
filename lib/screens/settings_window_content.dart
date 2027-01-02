@@ -10,6 +10,7 @@ import '../providers/clipboard_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/view_provider.dart';
 import '../models/dock_layout.dart';
+import '../models/todo_item.dart';
 import '../services/ai_endpoint_service.dart';
 import '../services/export_import_service.dart';
 import '../services/jev_triage_service.dart';
@@ -2409,10 +2410,19 @@ class _DataPaneState extends State<_DataPane> {
     final messenger = ScaffoldMessenger.of(context);
     try {
       final service = ExportImportService(cp.pocketBaseService);
-      final path = await service.exportToFile(cp.items, cp.tags);
+      // The settings engine has no TodoProvider, so read the tasks from the
+      // service directly; a failure here must not block the clip export.
+      List<TodoItem> todos = const [];
+      try {
+        todos = await cp.pocketBaseService.getTodos();
+      } catch (e) {
+        debugPrint('⚠️ Could not read todos for export: $e');
+      }
+      final path = await service.exportToFile(cp.items, cp.tags, todos: todos);
       if (path != null) {
         messenger.showSnackBar(SnackBar(
-            content: Text('Exported ${cp.items.length} items to file'),
+            content: Text('Exported ${cp.items.length} items, '
+                '${todos.length} todos to file'),
             backgroundColor: Colors.green));
       }
     } catch (e) {
@@ -2432,7 +2442,8 @@ class _DataPaneState extends State<_DataPane> {
       final result = await service.importFromFile();
       await cp.refresh();
       messenger.showSnackBar(SnackBar(
-        content: Text('Imported ${result.imported} items'
+        content: Text('Imported ${result.imported} items, '
+            '${result.todosImported} todos'
             '${result.errors.isNotEmpty ? ' (${result.errors.length} errors)' : ''}'),
         backgroundColor: result.errors.isEmpty ? Colors.green : Colors.orange,
       ));

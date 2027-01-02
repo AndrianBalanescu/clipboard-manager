@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:file_selector/file_selector.dart';
 import '../models/clipboard_item.dart';
 import '../models/tag.dart';
+import '../models/todo_item.dart';
 import '../services/pocketbase_service.dart';
 
 /// Result of an import operation
@@ -11,11 +12,13 @@ class ImportResult {
   final int imported;
   final int skipped;
   final List<String> errors;
+  final int todosImported;
 
   ImportResult({
     required this.imported,
     required this.skipped,
     required this.errors,
+    this.todosImported = 0,
   });
 }
 
@@ -27,7 +30,16 @@ class ExportImportService {
 
   /// Export clipboard items and tags to a JSON file.
   /// Returns the file path if successful.
-  Future<String?> exportToFile(List<ClipboardItem> items, List<Tag> tags) async {
+  ///
+  /// [todos] is optional so callers that do not have a todo list yet keep
+  /// working; when supplied the tasks are written under `todos`, alongside the
+  /// clips and tags. The export version stays 1 because the key is additive —
+  /// older importers ignore it and older files simply have no `todos`.
+  Future<String?> exportToFile(
+    List<ClipboardItem> items,
+    List<Tag> tags, {
+    List<TodoItem> todos = const [],
+  }) async {
     try {
       final now = DateTime.now();
       final dateStr = '${now.year}-${_pad(now.month)}-${_pad(now.day)}';
@@ -53,6 +65,8 @@ class ExportImportService {
           'name': tag.name,
           'color': tag.color,
         }).toList(),
+        if (todos.isNotEmpty)
+          'todos': todos.map((todo) => todo.toExportJson()).toList(),
       };
 
       final jsonStr = const JsonEncoder.withIndent('  ').convert(exportData);
@@ -74,7 +88,9 @@ class ExportImportService {
       final file = File(saveLocation.path);
       await file.writeAsString(jsonStr, flush: true);
 
-      debugPrint('✅ Exported ${items.length} items + ${tags.length} tags to ${saveLocation.path}');
+      debugPrint(
+          '✅ Exported ${items.length} items + ${tags.length} tags + '
+          '${todos.length} todos to ${saveLocation.path}');
       return saveLocation.path;
     } catch (e) {
       debugPrint('❌ Export failed: $e');
@@ -115,6 +131,7 @@ class ExportImportService {
 
       int imported = 0;
       int skipped = 0;
+      int todosImported = 0;
       final errors = <String>[];
 
       // Import tags first
@@ -189,8 +206,44 @@ class ExportImportService {
         }
       }
 
-      debugPrint('✅ Imported $imported items, skipped $skipped');
-      return ImportResult(imported: imported, skipped: skipped, errors: errors);
+      // Import todos. Tasks are self-contained snapshots, so they restore even
+      // when the clip they came from is not in the file (or was pruned).
+      final importedTodos = data['todos'] as List<dynamic>? ?? [];
+      for (final todoData in importedTodos) {
+        try {
+          if (todoData is! Map) {
+            skipped++;
+            continue;
+          }
+          final todo = TodoItem.fromExportJson(
+            Map<String, dynamic>.from(todoData),
+          );
+          if (todo == null) {
+            skipped++;
+            continue;
+          }
+          await _pocketBaseService.createTodo(
+            title: todo.title,
+            content: todo.content,
+            status: todo.status,
+            dueAt: todo.dueAt,
+            priority: todo.priority,
+            sortOrder: todo.sortOrder,
+          );
+          todosImported++;
+        } catch (e) {
+          errors.add('Todo import error: $e');
+          skipped++;
+        }
+      }
+
+      debugPrint('✅ Imported $imported items, $todosImported todos, skipped $skipped');
+      return ImportResult(
+        imported: imported,
+        skipped: skipped,
+        errors: errors,
+        todosImported: todosImported,
+      );
     } catch (e) {
       debugPrint('❌ Import failed: $e');
       return ImportResult(imported: 0, skipped: 0, errors: [e.toString()]);
