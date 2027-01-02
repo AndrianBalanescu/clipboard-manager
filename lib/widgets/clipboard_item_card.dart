@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../models/clipboard_item.dart';
 import '../models/todo_item.dart';
 import '../providers/clipboard_provider.dart';
+import '../providers/snippet_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/view_provider.dart';
 import '../utils/theme.dart';
@@ -862,9 +863,43 @@ class _TagDropdownButtonState extends State<_TagDropdownButton> {
                   ],
                 ),
               ),
+              const PopupMenuDivider(),
+              // Quick actions live here too so a clip can be filed without
+              // opening its detail screen: the tag icon is the affordance the
+              // user reaches for while triaging a list of clips.
+              const PopupMenuItem<String>(
+                value: 'add_todo',
+                height: 34,
+                child: Row(
+                  children: [
+                    Icon(Icons.checklist_rtl, size: 14),
+                    SizedBox(width: 8),
+                    Text('Add to TODO', style: TextStyle(fontSize: 12.5)),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'save_snippet',
+                height: 34,
+                child: Row(
+                  children: [
+                    Icon(Icons.bookmark_add_outlined, size: 14),
+                    SizedBox(width: 8),
+                    Text('Save as Snippet', style: TextStyle(fontSize: 12.5)),
+                  ],
+                ),
+              ),
             ];
           },
           onSelected: (value) async {
+            if (value == 'add_todo') {
+              _addToTodo(context);
+              return;
+            }
+            if (value == 'save_snippet') {
+              _saveAsSnippet(context);
+              return;
+            }
             if (value == 'create') {
               final created = await showCreateTagDialog(context);
               if (created == null) return;
@@ -886,6 +921,71 @@ class _TagDropdownButtonState extends State<_TagDropdownButton> {
           },
         );
       },
+    );
+  }
+
+  /// Saves the clip text as a reusable snippet. Snippets store text only, so an
+  /// image clip with no OCR/text body reports why instead of saving nothing.
+  void _saveAsSnippet(BuildContext context) {
+    final snippets = context.read<SnippetProvider?>();
+    if (snippets == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Snippets unavailable in this window'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final content = widget.item.displayContent;
+    if (content.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Snippets store text only. Images stay in history.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final title = content.length > 40 ? content.substring(0, 40) : content;
+    snippets.addSnippet(title: title, content: content);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved as snippet: $title'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  /// Saves this clip as a TODO task with a content snapshot.
+  void _addToTodo(BuildContext context) {
+    final todos = context.read<TodoProvider?>();
+    if (todos == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('TODO list unavailable in this window'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final text = widget.item.displayContent;
+    final title = TodoItem.titleFromContent(text);
+    if (title.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Nothing to add: images stay in clipboard history'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    todos.addTodo(title: title, content: text, clipId: widget.item.id);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Added to TODO: $title'),
+        duration: const Duration(seconds: 2),
+      ),
     );
   }
 }

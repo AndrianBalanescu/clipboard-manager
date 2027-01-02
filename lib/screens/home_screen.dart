@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:screen_retriever/screen_retriever.dart';
 import '../models/dock_layout.dart';
+import '../models/todo_item.dart';
 import '../providers/clipboard_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/view_provider.dart';
@@ -1293,6 +1294,14 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
               ),
               const SizedBox(width: 8),
               _BatchActionButton(
+                icon: Icons.checklist_rtl,
+                label: 'TODO',
+                color: AppTheme.emeraldColor,
+                enabled: provider.selectedCount > 0,
+                onPressed: () => _batchAddToTodo(context, provider),
+              ),
+              const SizedBox(width: 8),
+              _BatchActionButton(
                 icon: Icons.delete_outline,
                 label: 'Delete',
                 color: AppTheme.coralColor,
@@ -1617,6 +1626,51 @@ class _HomeScreenState extends State<HomeScreen> with WindowListener {
             child: const Text('Delete'),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Turns every selected clip into a TODO task (content snapshot + back
+  /// pointer). Textless clips (images without OCR) are skipped and reported,
+  /// because a task with an empty snapshot is useless.
+  Future<void> _batchAddToTodo(
+    BuildContext context,
+    ClipboardProvider provider,
+  ) async {
+    final todos = context.read<TodoProvider?>();
+    if (todos == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('TODO list unavailable in this window')),
+      );
+      return;
+    }
+    final selected = provider.items
+        .where((i) => provider.selectedIds.contains(i.id))
+        .toList();
+    var added = 0;
+    var skipped = 0;
+    for (final item in selected) {
+      final title = TodoItem.titleFromContent(item.displayContent);
+      if (title.isEmpty) {
+        skipped++;
+        continue;
+      }
+      await todos.addTodo(
+        title: title,
+        content: item.displayContent,
+        clipId: item.id,
+      );
+      added++;
+    }
+    if (!context.mounted) return;
+    provider.toggleSelectionMode();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Added $added to TODO'
+          '${skipped > 0 ? ' ($skipped skipped — no text)' : ''}',
+        ),
+        duration: const Duration(seconds: 2),
       ),
     );
   }

@@ -5,6 +5,8 @@ import 'package:clipboard_manager/models/tag.dart';
 import 'package:clipboard_manager/providers/clipboard_provider.dart';
 import 'package:clipboard_manager/providers/settings_provider.dart';
 import 'package:clipboard_manager/providers/todo_provider.dart';
+import 'package:clipboard_manager/providers/snippet_provider.dart';
+import 'package:clipboard_manager/models/snippet.dart';
 import 'package:clipboard_manager/services/clipboard_service.dart';
 import 'package:clipboard_manager/services/pocketbase_service.dart';
 import 'package:clipboard_manager/widgets/clipboard_item_card.dart';
@@ -76,6 +78,18 @@ class _FakePb extends PocketBaseService {
       [];
 
   final List<Map<String, dynamic>> todoCreates = [];
+  final List<Map<String, dynamic>> snippetCreates = [];
+
+  @override
+  Future<Snippet> createSnippet({
+    required String title,
+    required String content,
+    String category = 'General',
+    String? shortcut,
+  }) async {
+    snippetCreates.add({'title': title, 'content': content});
+    return Snippet(id: 'snip_1', title: title, content: content);
+  }
 
   @override
   Future<TodoItem> createTodo({
@@ -432,5 +446,122 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('TODO list unavailable in this window'), findsOneWidget);
     expect(pb.todoCreates, isEmpty);
+  });
+
+  testWidgets('tag menu Add to TODO files the clip without opening it',
+      (tester) async {
+    final pb = _FakePb();
+    final item = _item(text: 'tag menu todo\nsecond line');
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(wrapWithTodos(pb, provider, item));
+    await tester.pumpAndSettle();
+
+    await _openTagMenu(tester);
+    expect(find.text('Add to TODO'), findsOneWidget);
+    await tester.tap(find.text('Add to TODO'));
+    await tester.pumpAndSettle();
+
+    expect(pb.todoCreates, hasLength(1));
+    expect(pb.todoCreates.single['title'], 'tag menu todo');
+    expect(pb.todoCreates.single['content'], 'tag menu todo\nsecond line');
+    expect(pb.todoCreates.single['clip_id'], 'item_1');
+  });
+
+  testWidgets('tag menu Save as Snippet stores the clip text', (tester) async {
+    final pb = _FakePb();
+    final item = _item(text: 'reusable signature text');
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<SettingsProvider>(
+            create: (_) => SettingsProvider(pb),
+          ),
+          ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+          ChangeNotifierProvider<SnippetProvider>(
+            create: (_) => SnippetProvider(pb),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              height: 260,
+              child: ClipboardItemCard(
+                item: item,
+                isGridView: true,
+                onCopy: () {},
+                onDetail: () {},
+                onEdit: () {},
+                onDelete: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await _openTagMenu(tester);
+    expect(find.text('Save as Snippet'), findsOneWidget);
+    await tester.tap(find.text('Save as Snippet'));
+    await tester.pumpAndSettle();
+
+    expect(pb.snippetCreates, hasLength(1));
+    expect(pb.snippetCreates.single['content'], 'reusable signature text');
+  });
+
+  testWidgets('tag menu Save as Snippet refuses an image-only clip',
+      (tester) async {
+    final pb = _FakePb();
+    final now = DateTime.now();
+    final item = ClipboardItem(
+      id: 'item_img',
+      file: 'shot.png',
+      createdAt: now,
+      updatedAt: now,
+    );
+    final provider = await providerFor(pb, item);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<SettingsProvider>(
+            create: (_) => SettingsProvider(pb),
+          ),
+          ChangeNotifierProvider<ClipboardProvider>.value(value: provider),
+          ChangeNotifierProvider<SnippetProvider>(
+            create: (_) => SnippetProvider(pb),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              height: 260,
+              child: ClipboardItemCard(
+                item: item,
+                isGridView: true,
+                onCopy: () {},
+                onDetail: () {},
+                onEdit: () {},
+                onDelete: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await _openTagMenu(tester);
+    await tester.tap(find.text('Save as Snippet'));
+    await tester.pumpAndSettle();
+
+    expect(pb.snippetCreates, isEmpty);
+    expect(find.text('Snippets store text only. Images stay in history.'),
+        findsOneWidget);
   });
 }
